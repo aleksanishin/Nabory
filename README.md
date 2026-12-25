@@ -1,66 +1,66 @@
 # Nabory
 
 <p align="center">
-  <img src="docs/icon.png" width="128" alt="Значок Nabory">
+  <img src="docs/icon.png" width="128" alt="Nabory icon">
 </p>
 
-Nabory исправляет текст, набранный не в той раскладке. Если вместо `привет` получилось `ghbdtn`, программа заменяет слово и переключает раскладку. Работает локально на Mac, без истории набора и без буфера обмена.
+Nabory fixes text typed in the wrong keyboard layout. If you meant `hello` and got `руддщ`, it replaces the word and switches the layout. Everything stays on your Mac: no typing history and no clipboard.
 
-Поддерживаются раскладки ABC, «Русская» и «Испанская». Интерфейс можно переключить на English, Русский или Español.
+It supports ABC, Russian, and Spanish layouts. The interface can be switched to English, Russian, or Spanish.
 
-## Что умеет
+## What it does
 
-- Автоматически исправляет слово, как только ошибка раскладки становится очевидной.
-- Отменяет последнюю замену одним нажатием Control или клавишей Backspace сразу после исправления.
-- Запоминает отменённое слово и больше его не трогает. Свои исключения можно добавить, экспортировать и импортировать.
-- По ручной команде Control-Option-Пробел заменяет последнее слово, даже если словарь его не знает.
-- В режиме «Только вручную» Control лишь переключает раскладку, текст не меняется.
-- Не трогает пароли, менеджеры паролей, адреса, почту, пути и имена вроде `camelCase`.
-- Терминалы и редакторы кода по умолчанию исключены. Нужную программу можно разрешить в меню.
-- Умеет исправлять обычные опечатки. Эта функция выключена, пока её не включат в настройках.
-- Есть три уровня смелости: осторожно, обычно и смелее.
-- Звук смены раскладки можно выключить.
+- Corrects a word as soon as the wrong layout is obvious.
+- Undoes the last correction with a single Control tap, or with Backspace right after the change.
+- Remembers an undone word and leaves it alone next time. You can also add, export, and import your own exceptions.
+- Replaces the last word on demand with Control-Option-Space, even if the dictionary does not know it.
+- In Manual only mode, Control switches the layout and leaves the text unchanged.
+- Leaves passwords, password managers, URLs, email addresses, file paths, and names like `camelCase` alone.
+- Terminals and code editors are excluded by default. You can allow a specific app from the menu.
+- Can fix ordinary typos. This stays off until you turn it on in Settings.
+- Has three correction levels: Careful, Normal, and Bold.
+- The layout-switch sound can be turned off.
 
-## Установка
+## Install
 
-Нужны macOS 13 или новее и Command Line Tools:
+Nabory needs macOS 13 or later and the Command Line Tools:
 
 ```bash
 xcode-select --install
 ```
 
-Сборка и запуск:
+Build and open:
 
 ```bash
 ./build.sh
 open dist/Nabory.app
 ```
 
-При первом запуске macOS попросит доступ в разделе «Конфиденциальность и безопасность» → «Универсальный доступ». Без этого доступа Nabory не видит набранное слово и не может его заменить.
+On first launch, macOS asks for Accessibility access in Privacy & Security. Without that access, Nabory cannot see the word you typed or replace it.
 
-Если доступ уже выдан, а в строке меню горит «АЯ!», закройте программу через меню и откройте снова.
+If access is already granted and the menu bar shows `АЯ!`, quit Nabory from its menu and open it again.
 
-## Как пользоваться
+## How to use it
 
-| Действие | Как |
+| Action | How |
 | --- | --- |
-| Отменить автозамену | Один раз нажать Control или Backspace сразу после замены |
-| Заменить слово вручную | Control-Option-Пробел |
-| Сменить раскладку без замены текста | В режиме «Только вручную» один раз нажать Control |
-| Разрешить терминал или редактор | Меню Nabory → «Разрешить ещё в» |
-| Поставить паузу | Меню Nabory → «Пауза» |
+| Undo an automatic correction | Tap Control once, or press Backspace right after the change |
+| Replace a word by hand | Control-Option-Space |
+| Switch the layout without changing text | In Manual only mode, tap Control once |
+| Allow a terminal or editor | Nabory menu → Also allow in |
+| Pause | Nabory menu → Pause |
 
-Примеры: `ghbdtn` становится `привет`, `руддщ` становится `hello`, `рщдф` становится `hola`.
+Examples: `ghbdtn` becomes `привет`, `руддщ` becomes `hello`, `рщдф` becomes `hola`.
 
-## Приватность
+## Privacy
 
-Набранный текст не сохраняется и никуда не отправляется. Исключения, выбранные программы и настройки хранятся только на этом Mac. Локальный журнал решений выключен и, если его включить, записывает лишь тип решения и длину слова, без самого текста.
+Typed text is not saved and is not sent anywhere. Exceptions, allowed apps, and settings stay on this Mac. The local decision log is off. If you turn it on, it records only the kind of decision and the word length, never the typed text.
 
-## Проверка
+## Tests
 
 ```bash
 ./test.sh
 ./test.sh --mac
 ```
 
-Первая команда проверяет правила замены. Вторая дополнительно проверяет системный словарь и замену текста в обычном поле.
+The first command checks the correction rules. The second also checks the system dictionary and text replacement in an ordinary field.
