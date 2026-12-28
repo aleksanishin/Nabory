@@ -41,7 +41,7 @@ open dist/Nabory.app
 
 On first launch, macOS asks for Accessibility access in Privacy & Security. Without that access, Nabory cannot see the word you typed or replace it.
 
-If access is already granted and the menu bar shows `АЯ!`, quit Nabory from its menu and open it again.
+If access is already granted and you see `!` next to the Nabory icon in the menu bar, quit Nabory from its menu and open it again.
 
 ## How to use it
 

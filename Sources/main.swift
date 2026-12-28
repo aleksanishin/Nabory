@@ -59,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menuIcon = NSApp.applicationIconImage.copy() as! NSImage
+        menuIcon.size = NSSize(width: 20, height: 20)
+        item.button?.image = menuIcon
+        item.button?.imagePosition = .imageLeading
         item.menu = menu
         menu.delegate = self
         menu.autoenablesItems = false
@@ -89,12 +93,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
             engine.start()
         }
         let ready = engine.active
-        item.button?.title = paused ? "АⅡЯ" : ready ? (engine.manual ? "А·Я" : "А⇄Я") : "АЯ!"
-        item.button?.toolTip = L.s("brand")
+        item.button?.title = paused ? "Ⅱ" : ready ? (engine.manual ? "•" : "") : "!"
         window.title = L.s("brand")
         titleLabel.stringValue = L.s("brand")
         status.stringValue = paused ? L.s("statusPaused") : ready ? L.s("statusWorking") :
             trusted ? L.s("statusRestart") : L.s("statusAccess")
+        let state = ready && !paused ? L.s(engine.manual ? "modeManual" : "modeAuto") : status.stringValue
+        let label = L.s("brand") + " · " + state
+        item.button?.toolTip = label
+        item.button?.setAccessibilityLabel(label)
         status.textColor = ready ? .systemGreen : .labelColor
         hint.stringValue = paused ? L.s("hintPaused") :
             !trusted ? L.s("hintAccess") :
