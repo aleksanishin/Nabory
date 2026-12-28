@@ -1,7 +1,7 @@
 # Nabory
 
 <p align="center">
-  <img src="docs/icon.png" width="128" alt="Nabory icon">
+  <img src="docs/nabory-layers.png" width="128" alt="Nabory icon">
 </p>
 
 Nabory fixes text typed in the wrong keyboard layout. If you meant `hello` and got `руддщ`, it replaces the word and switches the layout. Everything stays on your Mac: no typing history and no clipboard.

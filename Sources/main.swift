@@ -57,16 +57,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         }
     }
 
+    private func loadAppIcon() -> NSImage {
+        // The system can still return the previous app icon after an in-place update.
+        guard let file = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+              let url = Bundle.main.url(forResource: file, withExtension: nil),
+              let image = NSImage(contentsOf: url) else { return NSApp.applicationIconImage }
+        return image
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let appIcon = loadAppIcon()
+        NSApp.applicationIconImage = appIcon
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let menuIcon = NSApp.applicationIconImage.copy() as! NSImage
+        let menuIcon = appIcon.copy() as! NSImage
         menuIcon.size = NSSize(width: 20, height: 20)
         item.button?.image = menuIcon
         item.button?.imagePosition = .imageLeading
         item.menu = menu
         menu.delegate = self
         menu.autoenablesItems = false
-        buildWindow()
+        buildWindow(appIcon: appIcon)
         engine.onPauseToggle = { [weak self] in self?.pause() }
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(focusChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -525,7 +535,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         fitWindow()
     }
 
-    private func buildWindow() {
+    private func buildWindow(appIcon: NSImage) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 478, height: settingsContentHeight),
                           styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = L.s("brand")
@@ -548,7 +558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
             view.frame = NSRect(x: x, y: box.bounds.height - top - height, width: width, height: height)
             box.addSubview(view)
         }
-        let icon = NSImageView(image: NSApp.applicationIconImage)
+        let icon = NSImageView(image: appIcon)
         icon.imageScaling = .scaleProportionallyUpOrDown
         place(icon, 22, 32, 68, 68)
         titleLabel.font = .systemFont(ofSize: 26, weight: .bold)
