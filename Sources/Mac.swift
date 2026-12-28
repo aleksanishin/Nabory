@@ -255,7 +255,12 @@ struct Editor {
     }
 
     func string(_ start: Int, _ length: Int) -> String? {
-        guard start >= 0, (1...48).contains(length) else { return nil }
+        guard (1...48).contains(length) else { return nil }
+        return text(start, length)
+    }
+
+    func text(_ start: Int, _ length: Int) -> String? {
+        guard start >= 0, (1...4000).contains(length) else { return nil }
         var r = CFRange(location: start, length: length)
         guard let value = AXValueCreate(.cfRange, &r) else { return nil }
         var result: CFTypeRef?
@@ -265,13 +270,58 @@ struct Editor {
         return text
     }
 
+    var selection: (start: Int, length: Int, text: String)? {
+        guard let range, range.length > 0, range.length <= 4000 else { return nil }
+        let selected = read(kAXSelectedTextAttribute) as? String
+        let value = (selected?.utf16.count == range.length ? selected : nil) ?? text(range.location, range.length)
+        guard let value, value.utf16.count == range.length else { return nil }
+        return (range.location, range.length, value)
+    }
+
     func select(_ start: Int, _ length: Int) -> Bool {
         var r = CFRange(location: start, length: length)
         guard let value = AXValueCreate(.cfRange, &r) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
 
-    // Never replace a selection made by the user.
+    func replaceSelection(_ original: String, with text: String) -> Bool {
+        guard safe, let current = selection, current.text == original, !text.isEmpty else { return false }
+        let start = current.start
+        var writable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &writable) == .success,
+           writable.boolValue,
+           AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success,
+           waitForSelection(text, start: start) {
+            _ = select(start, text.utf16.count)
+            return true
+        }
+        guard selection?.text == original || self.text(start, original.utf16.count) == original else { return false }
+        _ = select(start, original.utf16.count)
+        _ = insert(text)
+        if waitForSelection(text, start: start) {
+            _ = select(start, text.utf16.count)
+            return true
+        }
+        guard self.text(start, original.utf16.count) == original else { return false }
+        _ = select(start, original.utf16.count)
+        _ = postKey(51)
+        _ = insert(text)
+        if waitForSelection(text, start: start) {
+            _ = select(start, text.utf16.count)
+            return true
+        }
+        return false
+    }
+
+    private func waitForSelection(_ text: String, start: Int) -> Bool {
+        for _ in 0..<10 {
+            if self.text(start, text.utf16.count) == text { return true }
+            pause()
+        }
+        return self.text(start, text.utf16.count) == text
+    }
+
+    // Automatic correction still refuses a selection made by the user.
     // Some apps report a successful AX write and leave the text unchanged.
     func replace(_ change: Replacement, at end: Int) -> Bool {
         let size = change.original.utf16.count

@@ -11,10 +11,13 @@ It supports ABC, Russian, and Spanish layouts. The interface can be switched to 
 ## What it does
 
 - Corrects a word as soon as the wrong layout is obvious.
-- Undoes the last correction with a single Control tap, or with Backspace right after the change.
-- Remembers an undone word and leaves it alone next time. You can also add, export, and import your own exceptions.
-- Replaces the last word on demand with Control-Option-Space, even if the dictionary does not know it.
-- In Manual only mode, Control switches the layout and leaves the text unchanged.
+- Right after an automatic layout correction, the layout key restores the word. A second press remembers it. Backspace only deletes.
+- A remembered word is left alone next time. You can also add, export, and import your own exceptions.
+- Double Shift replaces the last word or the selected text, even if the dictionary does not know it.
+- A single Control tap switches the layout in both automatic and manual mode. The layout key can be changed in Settings.
+- Left Shift and Right Shift together pause or resume automatic correction.
+- Can restore the Russian letter ё in unambiguous words. This stays off until you turn it on in Settings.
+- Fixes a stuck Shift: `ПРивет` becomes `Привет`.
 - Leaves passwords, password managers, URLs, email addresses, file paths, and names like `camelCase` alone.
 - Terminals and code editors are excluded by default. You can allow a specific app from the menu.
 - Can fix ordinary typos. This stays off until you turn it on in Settings.
@@ -44,9 +47,12 @@ If access is already granted and the menu bar shows `АЯ!`, quit Nabory from it
 
 | Action | How |
 | --- | --- |
-| Undo an automatic correction | Tap Control once, or press Backspace right after the change |
-| Replace a word by hand | Control-Option-Space |
-| Switch the layout without changing text | In Manual only mode, tap Control once |
+| Undo an automatic correction | Right after the change, tap Control |
+| Remember the undone word | Tap Control once more |
+| Replace a word or the selection | Double Shift |
+| Switch the layout | Tap Control once |
+| Pause or resume | Left Shift + Right Shift |
+| Change the layout key | Settings → Keys |
 | Allow a terminal or editor | Nabory menu → Also allow in |
 | Pause | Nabory menu → Pause |
 

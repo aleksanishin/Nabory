@@ -109,6 +109,56 @@ struct Converter {
         translate(string, from: source, to: source == .ru ? .en : .ru)
     }
 
+    static func convertLetters(_ string: String, from source: Language, to target: Language) -> String? {
+        guard source != target, let fromLower = lower[source], let fromUpper = upper[source],
+              let toLower = lower[target], let toUpper = upper[target] else { return nil }
+        var result = ""
+        var changed = false
+        for char in string {
+            if let index = fromLower.firstIndex(of: char) {
+                result.append(toLower[index])
+                changed = true
+            } else if let index = fromUpper.firstIndex(of: char) {
+                result.append(toUpper[index])
+                changed = true
+            } else {
+                result.append(char)
+            }
+        }
+        return changed ? result : nil
+    }
+
+    func convertSelection(_ text: String, current: Language) -> Replacement? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, text.utf16.count <= 4000 else { return nil }
+        let source: Language = text.contains(where: Self.isRussian) ? .ru :
+            text.contains(where: Self.isSpanishOnly) ? .es :
+            (current == .ru ? .en : current)
+        let rivals = Language.allCases.filter { $0 != source && EnabledLanguages.contains($0) }
+        var best: Replacement?
+        var bestScore = 0
+        for target in rivals {
+            guard let converted = Self.convertLetters(text, from: source, to: target) else { continue }
+            let score = converted.split { !$0.isLetter }.reduce(0) { total, part in
+                let word = String(part).lowercased()
+                return total + (known(word, target) || Self.common(target).contains(word) ? 2 : 0)
+            }
+            if score > bestScore {
+                bestScore = score
+                best = Replacement(original: text, text: converted, target: target)
+            } else if best == nil {
+                best = Replacement(original: text, text: converted, target: target)
+            } else if score == bestScore, target == .en, source == .ru {
+                best = Replacement(original: text, text: converted, target: target)
+            }
+        }
+        if let best { return best }
+        let fallback: Language = source == .ru ? .en : .ru
+        guard EnabledLanguages.contains(fallback),
+              let converted = Self.convertLetters(text, from: source, to: fallback) else { return nil }
+        return Replacement(original: text, text: converted, target: fallback)
+    }
+
     static func isRussian(_ char: Character) -> Bool {
         lower[.ru]!.contains(char) || upper[.ru]!.contains(char)
     }

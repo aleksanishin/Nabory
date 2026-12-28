@@ -1,11 +1,13 @@
 import AppKit
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private let engine = Engine()
     private let menu = NSMenu()
     private var item: NSStatusItem!
     private var window: NSWindow!
+    private var settingsScroll: NSScrollView!
+    private let settingsContentHeight: CGFloat = 1060
     private var timer: Timer?
     private let status = NSTextField(labelWithString: "")
     private let hint = NSTextField(wrappingLabelWithString: "")
@@ -16,6 +18,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
     private let descriptionLabel = NSTextField(wrappingLabelWithString: "")
     private let login = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let sound = NSButton(checkboxWithTitle: "Sound when the layout changes", target: nil, action: nil)
+    private let languageLabel = NSTextField(labelWithString: "")
+    private let languagePopup = NSPopUpButton()
+    private let keysTitle = NSTextField(labelWithString: "")
+    private let keyLabel = NSTextField(labelWithString: "")
+    private let keyHint = NSTextField(wrappingLabelWithString: "")
+    private let layoutPopup = NSPopUpButton()
+    private let layoutChange = NSButton(title: "Change", target: nil, action: nil)
+    private let keysReset = NSButton(title: "Reset", target: nil, action: nil)
+    private var keyMonitor: Any?
+    private var globalKeyMonitor: Any?
+    private var recordingSlot: String?
+    private var pendingTap: TapKey?
     private let layoutsTitle = NSTextField(labelWithString: "")
     private let englishLayout = NSButton(checkboxWithTitle: "English", target: nil, action: nil)
     private let russianLayout = NSButton(checkboxWithTitle: "Russian", target: nil, action: nil)
@@ -23,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
     private let paceTitle = NSTextField(labelWithString: "")
     private let pace = NSSegmentedControl(labels: ["Careful", "Normal", "Bold"], trackingMode: .selectOne, target: nil, action: nil)
     private let spelling = NSButton(checkboxWithTitle: "Fix ordinary typos", target: nil, action: nil)
+    private let yoFix = NSButton(checkboxWithTitle: "Restore the letter ё", target: nil, action: nil)
     private let diagnostics = NSButton(checkboxWithTitle: "Write a local decision log", target: nil, action: nil)
     private let exportWords = NSButton(title: "Export", target: nil, action: nil)
     private let importWords = NSButton(title: "Import", target: nil, action: nil)
@@ -48,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         menu.delegate = self
         menu.autoenablesItems = false
         buildWindow()
+        engine.onPauseToggle = { [weak self] in self?.pause() }
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(focusChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         refresh()
@@ -66,7 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
 
     private func refresh() {
         let trusted = AXIsProcessTrusted()
-        if paused || !trusted {
+        engine.paused = paused
+        if !trusted {
             if engine.active { engine.stop() }
         } else if !engine.active {
             engine.start()
@@ -89,8 +106,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         modes.setLabel(L.s("modeAuto"), forSegment: 0)
         modes.setLabel(L.s("modeManual"), forSegment: 1)
         modes.selectedSegment = engine.manual ? 1 : 0
-        descriptionLabel.stringValue = engine.manual ? L.s("descManual") : L.s("descAuto")
-        example.placeholderString = engine.manual ? L.s("exampleManual") : L.s("exampleAuto")
+        descriptionLabel.stringValue = engine.manual
+            ? String(format: L.s("descManual"), Hotkeys.layout.display, L.s("replaceKey"))
+            : String(format: L.s("descAuto"), Hotkeys.layout.display, L.s("replaceKey"))
+        example.placeholderString = engine.manual
+            ? String(format: L.s("exampleManual"), Hotkeys.layout.display)
+            : L.s("exampleAuto")
+        refreshKeys()
+        languageLabel.stringValue = L.s("languageHeader")
+        if languagePopup.numberOfItems != InterfaceLanguage.allCases.count {
+            languagePopup.removeAllItems()
+            languagePopup.addItems(withTitles: InterfaceLanguage.allCases.map(\.nativeName))
+        }
+        languagePopup.selectItem(at: InterfaceLanguage.allCases.firstIndex(of: InterfaceLanguage.current) ?? 0)
         login.title = L.s("login")
         sound.title = L.s("sound")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -109,6 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         pace.selectedSegment = CorrectionPace.allCases.firstIndex(of: CorrectionPace.current) ?? 0
         spelling.title = L.s("spelling")
         spelling.state = SpellingFix.enabled ? .on : .off
+        yoFix.title = L.s("yoFix")
+        yoFix.state = YoFix.enabled ? .on : .off
         diagnostics.title = L.s("diagnostics")
         diagnostics.state = Diagnostics.enabled ? .on : .off
         exportWords.title = L.s("exportWords")
@@ -137,9 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         add(L.s("modeAuto"), #selector(automatic), checked: !engine.manual)
         add(L.s("modeManual"), #selector(manual), checked: engine.manual)
         menu.addItem(.separator())
-        add(L.s("menuSwitch"), #selector(toggleLayout))
-        add(engine.manual ? L.s("controlLayout") : L.s("controlUndo"), nil)
-        add(L.s("manualReplace"), nil)
+        add(L.s("menuSwitch") + "  ·  " + Hotkeys.layout.display, #selector(toggleLayout))
         menu.addItem(.separator())
         add(L.s("sound"), #selector(toggleSound), checked: Sound.enabled)
         menu.addItem(.separator())
@@ -210,6 +238,159 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         refresh()
     }
 
+    private func refreshKeys() {
+        keysTitle.stringValue = L.s("keysTitle")
+        keyLabel.stringValue = L.s("keyMain")
+        keyHint.stringValue = L.s("keyHint") + " " + L.s("replaceHint")
+        keysReset.title = L.s("keyReset")
+        layoutChange.title = recordingSlot == "layout" ? L.s("keyPress") : L.s("keyChange")
+        let titles = ["Control", "Option", "Command", "Caps Lock", L.s("keyCustom")]
+        if layoutPopup.numberOfItems != titles.count {
+            layoutPopup.removeAllItems()
+            layoutPopup.addItems(withTitles: titles)
+        } else {
+            layoutPopup.item(at: 4)?.title = L.s("keyCustom")
+        }
+        if recordingSlot == "layout" {
+            layoutPopup.item(at: 4)?.title = L.s("keyPress")
+            layoutPopup.selectItem(at: 4)
+        } else {
+            switch Hotkeys.layout.tap {
+            case .control: layoutPopup.selectItem(at: 0)
+            case .option: layoutPopup.selectItem(at: 1)
+            case .command: layoutPopup.selectItem(at: 2)
+            case .caps: layoutPopup.selectItem(at: 3)
+            case nil:
+                layoutPopup.item(at: 4)?.title = Hotkeys.layout.display
+                layoutPopup.selectItem(at: 4)
+            }
+            if Hotkeys.layout.tap != nil { layoutPopup.item(at: 4)?.title = L.s("keyCustom") }
+        }
+        layoutChange.isHidden = recordingSlot != "layout" && Hotkeys.layout.tap != nil
+    }
+
+    @objc private func chooseLayoutKey() {
+        let choice: Hotkey?
+        switch layoutPopup.indexOfSelectedItem {
+        case 0: choice = Hotkey(tap: .control)
+        case 1: choice = Hotkey(tap: .option)
+        case 2: choice = Hotkey(tap: .command)
+        case 3: choice = Hotkey(tap: .caps)
+        default:
+            startRecording("layout")
+            return
+        }
+        guard let choice, !Hotkeys.conflictsWithReplace(choice) else {
+            NSSound.beep()
+            refresh()
+            return
+        }
+        setMainKey(choice)
+    }
+
+    @objc private func recordLayoutKey() { startRecording("layout") }
+
+    @objc private func chooseInterfaceLanguage() {
+        let index = languagePopup.indexOfSelectedItem
+        guard InterfaceLanguage.allCases.indices.contains(index) else { return }
+        InterfaceLanguage.current = InterfaceLanguage.allCases[index]
+        refresh()
+    }
+
+    private func setMainKey(_ choice: Hotkey) {
+        Hotkeys.layout = choice
+        Hotkeys.undo = choice
+        engine.reset()
+        refresh()
+    }
+
+    @objc private func resetKeys() {
+        stopRecording()
+        Hotkeys.reset()
+        engine.reset()
+        refresh()
+    }
+
+    private func startRecording(_ slot: String) {
+        stopRecording()
+        recordingSlot = slot
+        Hotkeys.recording = true
+        refreshKeys()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            self?.capture(event)
+            return nil
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            self?.capture(event)
+        }
+    }
+
+    private func stopRecording() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let globalKeyMonitor { NSEvent.removeMonitor(globalKeyMonitor) }
+        keyMonitor = nil
+        globalKeyMonitor = nil
+        recordingSlot = nil
+        pendingTap = nil
+        Hotkeys.recording = false
+    }
+
+    private func capture(_ event: NSEvent) {
+        guard let slot = recordingSlot else { return }
+        if event.type == .keyDown && event.keyCode == 53 {
+            stopRecording()
+            refresh()
+            return
+        }
+        if event.type == .flagsChanged {
+            let code = Int64(event.keyCode)
+            if code == 57 {
+                commit(Hotkey(tap: .caps), slot: slot)
+                return
+            }
+            let tap: TapKey?
+            if TapKey.control.keyCodes.contains(code) { tap = .control }
+            else if TapKey.option.keyCodes.contains(code) { tap = .option }
+            else if TapKey.command.keyCodes.contains(code) { tap = .command }
+            else { tap = nil }
+            guard let tap else { return }
+            let down: Bool
+            switch tap {
+            case .control: down = event.modifierFlags.contains(.control)
+            case .option: down = event.modifierFlags.contains(.option)
+            case .command: down = event.modifierFlags.contains(.command)
+            case .caps: down = false
+            }
+            if down {
+                pendingTap = tap
+                return
+            }
+            let flags = event.modifierFlags
+            let busy = flags.contains(.control) || flags.contains(.option) || flags.contains(.command) || flags.contains(.shift)
+            if pendingTap == tap && !busy { commit(Hotkey(tap: tap), slot: slot) }
+            return
+        }
+        guard event.type == .keyDown else { return }
+        pendingTap = nil
+        let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+        guard let chosen = Hotkey.chord(key: Int64(event.keyCode), flags: flags) else { return }
+        commit(chosen, slot: slot)
+    }
+
+    private func commit(_ chosen: Hotkey, slot: String) {
+        guard !Hotkeys.conflictsWithReplace(chosen) else {
+            NSSound.beep()
+            pendingTap = nil
+            return
+        }
+        stopRecording()
+        setMainKey(chosen)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stopRecording()
+    }
+
     @objc private func setLayouts() {
         let choices: [(NSButton, Language)] = [(englishLayout, .en), (russianLayout, .ru), (spanishLayout, .es)]
         for (button, language) in choices {
@@ -231,6 +412,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
 
     @objc private func setSpelling() {
         SpellingFix.enabled = spelling.state == .on
+        refresh()
+    }
+
+    @objc private func setYoFix() {
+        YoFix.enabled = yoFix.state == .on
         refresh()
     }
 
@@ -292,8 +478,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
     @objc private func show() {
         refresh()
         window.center()
+        fitWindow()
+        window.center()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        scrollSettingsToTop()
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
                 guard let self, self.window.isVisible else { timer.invalidate(); self?.timer = nil; return }
@@ -302,14 +491,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         }
     }
 
+    private func fitWindow() {
+        let screen = window.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let height = min(settingsContentHeight, visible.height - 16)
+        var frame = window.frame
+        let top = frame.maxY
+        frame.size.height = height
+        frame.origin.y = top - height
+        if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - height }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
+        window.setFrame(frame, display: true)
+    }
+
+    private func scrollSettingsToTop() {
+        guard let scroll = settingsScroll, let document = scroll.documentView else { return }
+        let y = max(0, document.bounds.height - scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard window.isVisible else { return }
+        fitWindow()
+    }
+
     private func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 478, height: 888),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 478, height: settingsContentHeight),
                           styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = L.s("brand")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
-        let box = window.contentView!
+        window.delegate = self
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 478, height: settingsContentHeight))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 478, height: settingsContentHeight))
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.documentView = box
+        scroll.autoresizingMask = [.width, .height]
+        window.contentView = scroll
+        settingsScroll = scroll
         func place(_ view: NSView, _ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ height: CGFloat) {
             view.frame = NSRect(x: x, y: box.bounds.height - top - height, width: width, height: height)
             box.addSubview(view)
@@ -346,32 +573,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         sound.target = self
         sound.action = #selector(setSound)
         place(sound, 28, 418, 400, 22)
+        languageLabel.font = .systemFont(ofSize: 13)
+        place(languageLabel, 30, 450, 150, 20)
+        languagePopup.target = self
+        languagePopup.action = #selector(chooseInterfaceLanguage)
+        place(languagePopup, 184, 446, 168, 26)
+        keysTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        place(keysTitle, 30, 484, 200, 18)
+        keysReset.bezelStyle = .rounded
+        keysReset.target = self
+        keysReset.action = #selector(resetKeys)
+        place(keysReset, 360, 480, 90, 26)
+        keyLabel.font = .systemFont(ofSize: 13)
+        place(keyLabel, 30, 512, 150, 20)
+        layoutPopup.target = self
+        layoutPopup.action = #selector(chooseLayoutKey)
+        place(layoutPopup, 184, 508, 150, 26)
+        layoutChange.bezelStyle = .rounded
+        layoutChange.target = self
+        layoutChange.action = #selector(recordLayoutKey)
+        place(layoutChange, 342, 507, 108, 28)
+        keyHint.font = .systemFont(ofSize: 12)
+        keyHint.textColor = .secondaryLabelColor
+        place(keyHint, 30, 540, 418, 48)
         layoutsTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(layoutsTitle, 30, 448, 418, 18)
+        place(layoutsTitle, 30, 596, 418, 18)
         for button in [englishLayout, russianLayout, spanishLayout] {
             button.target = self
             button.action = #selector(setLayouts)
         }
-        place(englishLayout, 28, 470, 130, 22)
-        place(russianLayout, 168, 470, 130, 22)
-        place(spanishLayout, 308, 470, 140, 22)
+        place(englishLayout, 28, 618, 130, 22)
+        place(russianLayout, 168, 618, 130, 22)
+        place(spanishLayout, 308, 618, 140, 22)
         paceTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(paceTitle, 30, 500, 418, 18)
+        place(paceTitle, 30, 648, 418, 18)
         pace.target = self
         pace.action = #selector(setPace)
         pace.segmentDistribution = .fillEqually
-        place(pace, 28, 522, 422, 28)
+        place(pace, 28, 670, 422, 28)
         spelling.target = self
         spelling.action = #selector(setSpelling)
-        place(spelling, 28, 558, 400, 22)
+        place(spelling, 28, 706, 400, 22)
+        yoFix.target = self
+        yoFix.action = #selector(setYoFix)
+        place(yoFix, 28, 730, 400, 22)
         diagnostics.target = self
         diagnostics.action = #selector(setDiagnostics)
-        place(diagnostics, 28, 582, 400, 22)
+        place(diagnostics, 28, 754, 400, 22)
         exceptionsTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(exceptionsTitle, 30, 614, 418, 18)
+        place(exceptionsTitle, 30, 786, 418, 18)
         exceptionsHint.font = .systemFont(ofSize: 12)
         exceptionsHint.textColor = .secondaryLabelColor
-        place(exceptionsHint, 30, 634, 418, 32)
+        place(exceptionsHint, 30, 806, 418, 32)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("word"))
         column.width = 400
         exceptionsTable.addTableColumn(column)
@@ -384,32 +637,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         exceptionsScroll.hasVerticalScroller = true
         exceptionsScroll.borderType = .bezelBorder
         exceptionsScroll.drawsBackground = true
-        place(exceptionsScroll, 28, 670, 422, 72)
+        place(exceptionsScroll, 28, 842, 422, 72)
         exceptionField.placeholderString = L.s("exceptionPlaceholder")
         exceptionField.font = .systemFont(ofSize: 13)
         exceptionField.target = self
         exceptionField.action = #selector(addExceptionWord)
-        place(exceptionField, 28, 752, 168, 24)
+        place(exceptionField, 28, 924, 168, 24)
         addException.bezelStyle = .rounded
         addException.target = self
         addException.action = #selector(addExceptionWord)
-        place(addException, 202, 750, 78, 28)
+        place(addException, 202, 922, 78, 28)
         removeException.bezelStyle = .rounded
         removeException.target = self
         removeException.action = #selector(removeExceptionWord)
         removeException.isEnabled = false
-        place(removeException, 284, 750, 78, 28)
+        place(removeException, 284, 922, 78, 28)
         importWords.bezelStyle = .rounded
         importWords.target = self
         importWords.action = #selector(importExceptionWords)
-        place(importWords, 366, 750, 84, 28)
+        place(importWords, 366, 922, 84, 28)
         exportWords.bezelStyle = .rounded
         exportWords.target = self
         exportWords.action = #selector(exportExceptionWords)
-        place(exportWords, 28, 786, 100, 28)
+        place(exportWords, 28, 958, 100, 28)
         foot.font = .systemFont(ofSize: 12)
         foot.textColor = .secondaryLabelColor
-        place(foot, 30, 824, 418, 40)
+        place(foot, 30, 996, 418, 40)
     }
 }
 

@@ -103,7 +103,7 @@ enum TokenGuard {
     }
 
     private static func looksLikeAcronym(_ token: String) -> Bool {
-        (2...6).contains(token.count) && token.allSatisfy { $0.isASCII && $0.isUppercase && $0.isLetter }
+        (2...6).contains(token.count) && token.allSatisfy { $0.isUppercase && $0.isLetter }
     }
 }
 
@@ -181,6 +181,49 @@ enum CorrectionMemory {
     static func reset() { pairs = [:] }
 }
 
+enum StuckShift {
+    static func fix(_ token: String) -> String? {
+        let chars = Array(token)
+        guard chars.count >= 3,
+              chars[0].isLetter, chars[0].isUppercase,
+              chars[1].isLetter, chars[1].isUppercase,
+              chars.dropFirst(2).contains(where: { $0.isLetter && $0.isLowercase }),
+              chars.dropFirst(2).allSatisfy({ !$0.isLetter || $0.isLowercase }) else { return nil }
+        return String(chars[0]) + String(chars[1]).lowercased() + String(chars.dropFirst(2))
+    }
+}
+
+enum YoFix {
+    static var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "yoFix") }
+        set { UserDefaults.standard.set(newValue, forKey: "yoFix") }
+    }
+
+    private static let words: [String: String] = [
+        "еще": "ещё", "ее": "её", "мое": "моё", "твое": "твоё", "свое": "своё",
+        "елка": "ёлка", "еж": "ёж", "мед": "мёд", "лед": "лёд",
+        "самолет": "самолёт", "вертолет": "вертолёт", "ребенок": "ребёнок", "тетя": "тётя",
+        "черный": "чёрный", "желтый": "жёлтый", "зеленый": "зелёный", "теплый": "тёплый",
+        "легкий": "лёгкий", "тяжелый": "тяжёлый", "надежный": "надёжный",
+        "прием": "приём", "объем": "объём", "подъем": "подъём",
+        "счет": "счёт", "учет": "учёт", "расчет": "расчёт",
+        "идет": "идёт", "дает": "даёт", "берет": "берёт", "несет": "несёт",
+        "везет": "везёт", "живет": "живёт", "пьет": "пьёт", "поет": "поёт",
+        "остается": "остаётся", "придется": "придётся", "найдет": "найдёт",
+        "пойдет": "пойдёт", "придет": "придёт", "уйдет": "уйдёт", "войдет": "войдёт"
+    ]
+
+    static func suggestion(for token: String) -> String? {
+        guard enabled, token.count >= 2, token.allSatisfy(\.isLetter),
+              !WordExceptions.contains(token) else { return nil }
+        let lower = token.lowercased()
+        guard let fixed = words[lower], fixed != lower else { return nil }
+        if token == token.uppercased() { return fixed.uppercased() }
+        if token.first?.isUppercase == true { return fixed.prefix(1).uppercased() + fixed.dropFirst() }
+        return fixed
+    }
+}
+
 enum SpellingFix {
     static var enabled: Bool {
         get { UserDefaults.standard.bool(forKey: "spellingFix") }
@@ -194,7 +237,8 @@ enum SpellingFix {
     ]
 
     static func suggestion(for token: String, language: Language, known: (String, Language) -> Bool) -> String? {
-        guard enabled, token.count >= 3, token.allSatisfy(\.isLetter) else { return nil }
+        guard enabled, token.count >= 3, token.allSatisfy(\.isLetter),
+              !WordExceptions.contains(token) else { return nil }
         let lower = token.lowercased()
         if let fixed = common[language]?[lower] { return matchCase(token, fixed) }
         guard !known(lower, language) else { return nil }

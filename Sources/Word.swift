@@ -15,7 +15,7 @@ extension Converter {
 
         func attempt(_ token: String, tail: String) -> Replacement? {
             guard token.count <= 40 else { return nil }
-            let change: Replacement
+            var change: Replacement
             if manual {
                 let from: Language = token.contains(where: Self.isRussian) ? .ru :
                     token.contains(where: Self.isSpanishOnly) ? .es : .en
@@ -42,16 +42,26 @@ extension Converter {
                     change = Replacement(original: token, text: alt, target: fallback)
                 }
             } else {
-                guard token.count >= 4 || finished else { return nil }
                 if let auto = suggest(token, from: source, finished: finished) {
                     change = auto
                 } else if finished, EnabledLanguages.contains(source), !TokenGuard.isProtected(token),
                           let fixed = SpellingFix.suggestion(for: token, language: source, known: known) {
                     change = Replacement(original: token, text: fixed, target: source)
+                } else if finished, let fixed = YoFix.suggestion(for: token) {
+                    change = Replacement(original: token, text: fixed, target: .ru)
+                } else if finished, let fixed = StuckShift.fix(token) {
+                    change = Replacement(original: token, text: fixed, target: source)
                 } else {
                     return nil
                 }
+                if finished {
+                    var text = change.text
+                    if change.target == .ru, let yo = YoFix.suggestion(for: text) { text = yo }
+                    if let stuck = StuckShift.fix(text) { text = stuck }
+                    change = Replacement(original: change.original, text: text, target: change.target)
+                }
             }
+            guard token.count >= 4 || finished || manual else { return nil }
             return Replacement(original: token + tail, text: change.text + tail, target: change.target)
         }
         // A final English period or comma may itself stand for ю or б.

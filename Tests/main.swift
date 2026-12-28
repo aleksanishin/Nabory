@@ -99,6 +99,43 @@ control.cancel()
 expect(!control.update(down:false,alone:true,time:2.1),"Ctrl+C")
 _ = control.update(down:true,alone:true,time:3)
 expect(!control.update(down:false,alone:true,time:4),"held")
+expect(Hotkey.layoutDefault.display == "Control", "default layout key")
+expect(Hotkey.replaceDefault.display == "Double Shift", "default replace key")
+expect(Hotkey.parse(Hotkey.replaceDefault.stored) == Hotkey.replaceDefault, "replace key roundtrip")
+expect(Hotkey.reserved(Hotkey(keyCode: 49, control: true)), "control-space reserved")
+expect(!Hotkey.reserved(Hotkey.replaceDefault), "replace shortcut allowed")
+expect(Hotkey.parse(Hotkey.legacyReplace.stored) == Hotkey.legacyReplace, "legacy replace roundtrip")
+var doubleShift = DoubleShift()
+expect(!doubleShift.update(down: true, alone: true, both: false, time: 1), "first shift down")
+expect(!doubleShift.update(down: false, alone: true, both: false, time: 1.1), "first shift tap")
+expect(!doubleShift.update(down: true, alone: true, both: false, time: 1.25), "second shift down")
+expect(doubleShift.update(down: false, alone: true, both: false, time: 1.35), "double shift")
+_ = doubleShift.update(down: true, alone: true, both: false, time: 2)
+doubleShift.cancel()
+expect(!doubleShift.update(down: false, alone: true, both: false, time: 2.1), "shift with a letter")
+expect(converter.convertSelection("ghbdtn rfr ltkf", current: .en)?.text == "привет как дела", "select latin to russian")
+expect(converter.convertSelection("руддщ цщкдв", current: .ru)?.text == "hello world", "select russian to english")
+expect(StuckShift.fix("ПРивет") == "Привет", "stuck shift russian")
+expect(StuckShift.fix("HEllo") == "Hello", "stuck shift english")
+expect(StuckShift.fix("ПРИВЕТ") == nil, "all caps stay")
+let savedYo = YoFix.enabled
+YoFix.enabled = true
+expect(converter.correction(before: "еще ", complete: true, source: .ru, finished: true)?.text == "ещё ", "yo еще")
+expect(converter.correction(before: "все ", complete: true, source: .ru, finished: true) == nil, "все stays")
+YoFix.enabled = false
+expect(converter.correction(before: "еще ", complete: true, source: .ru, finished: true) == nil, "yo off")
+YoFix.enabled = savedYo
+expect(converter.correction(before: "ПРивет ", complete: true, source: .ru, finished: true)?.text == "Привет ", "fix stuck shift")
+let savedLayoutKey = Hotkeys.layout
+let savedUndoKey = Hotkeys.undo
+let savedReplaceKey = Hotkeys.replace
+Hotkeys.reset()
+expect(!Hotkeys.conflict(Hotkey(tap: .control), ignoring: "layout"), "shared control tap allowed")
+expect(Hotkeys.conflict(Hotkey.replaceDefault, ignoring: "layout"), "layout cannot take double shift")
+expect(Hotkeys.conflict(Hotkey(keyCode: 49, control: true), ignoring: "replace"), "reserved shortcut rejected")
+Hotkeys.layout = savedLayoutKey
+Hotkeys.undo = savedUndoKey
+Hotkeys.replace = savedReplaceKey
 expect(WordExceptions.normalize("  Ghbdtn, ") == "ghbdtn", "normalize exception")
 expect(WordExceptions.add("Ghbdtn!"), "add exception")
 expect(WordExceptions.contains("ghbdtn"), "exception stored")
@@ -121,6 +158,7 @@ SpellingFix.enabled = false
 CorrectionMemory.reset()
 expect(TokenGuard.isProtected("iPhone"), "camelCase protected")
 expect(TokenGuard.isProtected("NASA"), "acronym protected")
+expect(TokenGuard.isProtected("СВК"), "russian acronym protected")
 expect(!TokenGuard.isTechnical("GHBDTN"), "caps word can still convert")
 expect(TokenGuard.isProtected("user_name"), "snake protected")
 expect(TokenGuard.isProtected("https://example.com"), "url protected")
@@ -138,6 +176,10 @@ EnabledLanguages.all = savedLanguages.isEmpty ? Set(Language.allCases) : savedLa
 SpellingFix.enabled = true
 check("recieve", "receive", end: true)
 check("recieve", nil)
+check("СВК", nil, .ru, end: true)
+WordExceptions.add("канешно")
+check("канешно", nil, .ru, end: true)
+WordExceptions.remove("канешно")
 SpellingFix.enabled = false
 CorrectionMemory.accept(Replacement(original: "лунашч", text: "keyfix", target: .en))
 check("лунашч", "keyfix", .ru, end: true)
@@ -185,6 +227,9 @@ func walk(_ obj:AXUIElement){
         expect(!editor.replace(change,at:8),"stale caret")
         expect(editor.replace(change,at:9),"AX replace")
         expect(text.string == "my привет" && text.selectedRange().location == 9,"AX result")
+        text.setSelectedRange(NSRange(location:3,length:6))
+        expect(editor.replaceSelection("привет", with: "ghbdtn"), "AX selection replace")
+        expect(text.string == "my ghbdtn" && text.selectedRange().length == 6, "AX selection result")
         edited = true
     }
     for e in editor.read("AXChildren") as? [AXUIElement] ?? [] { walk(e) }

@@ -13,7 +13,15 @@ private func keyboardCallback(proxy: CGEventTapProxy, type: CGEventType,
 final class Engine {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    private var control = ControlTap()
+    private var layoutTap = ModifierTap()
+    private var undoTap = ModifierTap()
+    private var replaceTap = ModifierTap()
+    private var doubleShift = DoubleShift()
+    private var leftShift = false
+    private var rightShift = false
+    private var bothShifts = false
+    private var lastCaps: TimeInterval = 0
+    private var capturedChord: Int64?
     private var pid: pid_t = -1
     private var length = 0
     private var pending: DispatchWorkItem?
@@ -21,8 +29,10 @@ final class Engine {
     private var undo: (editor: Editor, change: Replacement, previous: Language, start: Int)?
     private var skipWord = false
     private var capturedSpace = false
-    private var capturedBackspace = false
     private var undoFresh = false
+    private var undoAutomatic = false
+    private var pendingException: String?
+    private var rejectFresh = false
     private var replacing = false
     private var held: [(CGKeyCode, CGEventFlags)] = []
 
@@ -32,6 +42,9 @@ final class Engine {
             reset()
         }
     }
+
+    var paused = false
+    var onPauseToggle: (() -> Void)?
 
     var active: Bool {
         guard let tap else { return false }
@@ -72,10 +85,16 @@ final class Engine {
         expire?.cancel()
         undo = nil
         undoFresh = false
+        undoAutomatic = false
+        pendingException = nil
+        rejectFresh = false
         length = 0
         skipWord = false
         held.removeAll()
-        control.cancel()
+        layoutTap.cancel()
+        undoTap.cancel()
+        replaceTap.cancel()
+        doubleShift.cancel()
     }
 
     private func allowed() -> Bool {
@@ -104,41 +123,45 @@ final class Engine {
             return type == .keyDown || type == .keyUp
         }
         if type == .keyUp {
-            if key == 49 && capturedSpace { capturedSpace = false; return true }
-            if key == 51 && capturedBackspace { capturedBackspace = false; return true }
+            if capturedSpace && Hotkeys.replace.keyCode == key { capturedSpace = false; return true }
+            if capturedChord == key { capturedChord = nil; return true }
             return false
         }
         let flags = event.flags
+        if Hotkeys.recording { return false }
         if type == .flagsChanged {
-            guard key == 59 || key == 62 else { control.cancel(); return false }
-            let alone = flags.intersection([.maskShift,.maskAlternate,.maskCommand,.maskSecondaryFn]).isEmpty
-            if control.update(down: flags.contains(.maskControl), alone: alone, time: ProcessInfo.processInfo.systemUptime) {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.allowed() else { return }
-                    if self.manual { Layout.toggle() } else { self.revert() }
-                }
-            }
-            return false
+            return handleTap(key: key, flags: flags)
         }
-        control.cancel()
+        layoutTap.cancel()
+        undoTap.cancel()
+        replaceTap.cancel()
+        doubleShift.cancel()
         let mods = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn])
-        if key == 49 && mods == [.maskControl, .maskAlternate], allowed() {
+        if Hotkeys.replace.matchesChord(key: key, flags: flags), allowed() {
             if !capturedSpace {
                 capturedSpace = true
                 pending?.cancel()
-                DispatchQueue.main.async { [weak self] in self?.check(limit: 48, finished: true, explicit: true) }
+                DispatchQueue.main.async { [weak self] in self?.replaceByHand() }
             }
             return true
         }
-        guard !manual else { return false }
-        if key == 51, undoFresh, undo != nil, mods.subtracting(.maskShift).isEmpty, allowed() {
-            if !capturedBackspace {
-                capturedBackspace = true
-                pending?.cancel()
+        if Hotkeys.layout.matchesChord(key: key, flags: flags), allowed() {
+            if capturedChord != key {
+                capturedChord = key
+                DispatchQueue.main.async { [weak self] in self?.switchLayoutOrReject() }
+            }
+            return true
+        }
+        if Hotkeys.undo.matchesChord(key: key, flags: flags), Hotkeys.undo != Hotkeys.layout, !manual, allowed() {
+            if capturedChord != key {
+                capturedChord = key
                 DispatchQueue.main.async { [weak self] in self?.revert() }
             }
             return true
         }
+        rejectFresh = false
+        pendingException = nil
+        guard !manual, !paused else { return false }
         undoFresh = false
         guard mods.subtracting(.maskShift).isEmpty, key <= 50, key != 36, key != 48, allowed() else {
             reset()
@@ -151,16 +174,51 @@ final class Engine {
         let count = length + 1
         length = space ? 0 : min(49, count)
         defer { if space { skipWord = false } }
-        guard !skipWord, count >= 4, count <= 44 else { return false }
+        guard !skipWord, count <= 44, count >= 4 || (finish && count >= 3) else { return false }
         let task = DispatchWorkItem { [weak self] in self?.check(limit: count, finished: finish) }
         pending = task
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24), execute: task)
         return false
     }
 
+    private func replaceByHand() {
+        if convertSelection() { return }
+        check(limit: 48, finished: true, explicit: true)
+    }
+
+    @discardableResult
+    private func convertSelection() -> Bool {
+        let owner = pid
+        guard allowed(), owner == pid, let current = Layout.current,
+              let editor = Editor.focused(pid: pid), let selected = editor.selection,
+              selected.text.contains(where: \.isLetter),
+              let change = converter.convertSelection(selected.text, current: current),
+              Layout.current == current, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+              let stillFocused = Editor.focused(pid: owner), CFEqual(stillFocused.element, editor.element) else { return false }
+        if change.target != current {
+            guard Layout.select(change.target, sound: false) else { return false }
+        }
+        replacing = true
+        let replaced = editor.replaceSelection(selected.text, with: change.text)
+        guard replaced else {
+            replacing = false
+            if change.target != current { _ = Layout.select(current, sound: false) }
+            drainHeld()
+            return false
+        }
+        if change.target != current { Sound.play() }
+        Diagnostics.note("selection", length: change.original.count)
+        skipWord = true
+        length = 0
+        drainHeld()
+        replacing = false
+        drainHeld()
+        return true
+    }
+
     private func check(limit: Int, finished: Bool, explicit: Bool = false) {
         let owner = pid
-        guard allowed(), owner == pid, explicit || !manual,
+        guard allowed(), owner == pid, explicit || (!manual && !paused),
               let current = Layout.current, let editor = Editor.focused(pid: pid),
               let end = editor.caret, end > 0 else { return }
         let start = max(0, end - min(limit + 1, 48))
@@ -190,12 +248,14 @@ final class Engine {
         if !manual {
             undo = (editor, change, current, end - change.text.utf16.count)
             undoFresh = true
+            undoAutomatic = !explicit && layoutChanged
             expire?.cancel()
             let accepted = change
             let timeout = DispatchWorkItem { [weak self] in
                 CorrectionMemory.accept(accepted)
                 self?.undo = nil
                 self?.undoFresh = false
+                self?.undoAutomatic = false
             }
             expire = timeout
             DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
@@ -207,29 +267,52 @@ final class Engine {
         drainHeld()
     }
 
-    private func revert() {
+    private func switchLayoutOrReject() {
+        if !manual, rejectFresh, let word = pendingException {
+            WordExceptions.remember(word)
+            pendingException = nil
+            rejectFresh = false
+            expire?.cancel()
+            Diagnostics.note("exception", length: word.count)
+            return
+        }
+        if !manual, undoFresh, undoAutomatic, revert() { return }
+        Layout.toggle()
+    }
+
+    @discardableResult
+    private func revert() -> Bool {
         guard let last = undo, Layout.current == last.change.target,
               let editor = Editor.focused(pid: pid), CFEqual(editor.element, last.editor.element),
               let end = editor.caret, let current = editor.string(last.start, end - last.start),
-              let back = last.change.reversed(in: current, previous: last.previous) else { return }
+              let back = last.change.reversed(in: current, previous: last.previous) else { return false }
         replacing = true
         let replaced = editor.replace(back, at: end)
         guard replaced else {
             replacing = false
             drainHeld()
-            return
+            return false
         }
         let replay = held
+        let word = back.text
         reset()
         held = replay
         skipWord = !current.hasSuffix(" ")
-        WordExceptions.remember(back.text)
-        CorrectionMemory.forget(back.text)
-        Diagnostics.note("undo", length: back.text.count)
+        pendingException = word
+        rejectFresh = true
+        CorrectionMemory.forget(word)
+        Diagnostics.note("undo", length: word.count)
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.pendingException = nil
+            self?.rejectFresh = false
+        }
+        expire = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
         if !Layout.select(back.target) { NSSound.beep() }
         drainHeld()
         replacing = false
         drainHeld()
+        return true
     }
 
     private func drainHeld() {
@@ -265,5 +348,92 @@ final class Engine {
             up.post(tap: .cghidEventTap)
             pause()
         }
+    }
+
+    private func handleTap(key: Int64, flags: CGEventFlags) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if key == 56 || key == 60 {
+            let raw = flags.rawValue
+            leftShift = (raw & 0x00000002) != 0
+            rightShift = (raw & 0x00000004) != 0
+            let down = key == 56 ? leftShift : rightShift
+            let both = leftShift && rightShift
+            if down {
+                rejectFresh = false
+                pendingException = nil
+            }
+            if both && !bothShifts {
+                bothShifts = true
+                doubleShift.cancel()
+                DispatchQueue.main.async { [weak self] in self?.onPauseToggle?() }
+                return false
+            }
+            if !both { bothShifts = false }
+            let others: CGEventFlags = [.maskAlternate, .maskCommand, .maskControl, .maskSecondaryFn]
+            let alone = flags.intersection(others).isEmpty
+            if Hotkeys.replace.doubleTap, doubleShift.update(down: down, alone: alone, both: both, time: now) {
+                pending?.cancel()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.allowed() else { return }
+                    self.replaceByHand()
+                }
+            }
+            return false
+        }
+        if Hotkeys.layout.tap == .caps, key == 57 {
+            layoutTap.cancel()
+            undoTap.cancel()
+            if now - lastCaps > 0.35, allowed() {
+                lastCaps = now
+                DispatchQueue.main.async { [weak self] in self?.switchLayoutOrReject() }
+            }
+            return true
+        }
+        if Hotkeys.undo.tap == .caps, Hotkeys.layout.tap != .caps, key == 57, !manual {
+            if now - lastCaps > 0.35, allowed() {
+                lastCaps = now
+                DispatchQueue.main.async { [weak self] in self?.revert() }
+            }
+            return true
+        }
+
+        let layoutKey = Hotkeys.layout.tap
+        let undoKey = Hotkeys.undo.tap
+        let replaceKey = Hotkeys.replace.tap
+        guard [layoutKey, undoKey, replaceKey].contains(where: { $0?.keyCodes.contains(key) == true }) else {
+            layoutTap.cancel()
+            undoTap.cancel()
+            replaceTap.cancel()
+            return false
+        }
+
+        func alone(_ tap: TapKey) -> Bool {
+            var others: CGEventFlags = [.maskShift, .maskAlternate, .maskCommand, .maskControl, .maskSecondaryFn]
+            if let mine = tap.flag { others.remove(mine) }
+            return flags.intersection(others).isEmpty
+        }
+
+        var fired = false
+        if let layoutKey, layoutKey.keyCodes.contains(key), let flag = layoutKey.flag {
+            fired = layoutTap.update(down: flags.contains(flag), alone: alone(layoutKey), time: now) || fired
+        }
+        if let undoKey, undoKey.keyCodes.contains(key), let flag = undoKey.flag {
+            fired = undoTap.update(down: flags.contains(flag), alone: alone(undoKey), time: now) || fired
+        }
+        if let replaceKey, replaceKey.keyCodes.contains(key), let flag = replaceKey.flag {
+            fired = replaceTap.update(down: flags.contains(flag), alone: alone(replaceKey), time: now) || fired
+        }
+        guard fired else { return false }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.allowed() else { return }
+            if Hotkeys.replace.tap?.keyCodes.contains(key) == true {
+                self.replaceByHand()
+            } else if Hotkeys.layout.tap?.keyCodes.contains(key) == true {
+                self.switchLayoutOrReject()
+            } else if !self.manual {
+                self.revert()
+            }
+        }
+        return false
     }
 }
