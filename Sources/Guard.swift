@@ -163,7 +163,10 @@ enum CorrectionMemory {
     static func accept(_ change: Replacement) {
         let original = WordExceptions.normalize(change.original)
         let text = change.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard original.count >= 2, !text.isEmpty else { return }
+        guard (2...40).contains(original.count), (2...40).contains(text.count),
+              original.allSatisfy(\.isLetter), text.allSatisfy(\.isLetter),
+              !TokenGuard.isTechnical(change.original.trimmingCharacters(in: .whitespacesAndNewlines)),
+              !TokenGuard.isTechnical(text) else { return }
         var next = pairs
         next[original] = text + "\t" + change.target.rawValue
         if next.count > 500 {
@@ -184,7 +187,7 @@ enum CorrectionMemory {
 enum StuckShift {
     static func fix(_ token: String) -> String? {
         let chars = Array(token)
-        guard chars.count >= 3,
+        guard chars.count >= 3, chars.allSatisfy(\.isLetter),
               chars[0].isLetter, chars[0].isUppercase,
               chars[1].isLetter, chars[1].isUppercase,
               chars.dropFirst(2).contains(where: { $0.isLetter && $0.isLowercase }),
@@ -212,6 +215,40 @@ enum YoFix {
         "остается": "остаётся", "придется": "придётся", "найдет": "найдёт",
         "пойдет": "пойдёт", "придет": "придёт", "уйдет": "уйдёт", "войдет": "войдёт"
     ]
+
+    // Match a small, bounded suffix. A bare "все" and plural subjects stay intact.
+    static let contextLimit = 32
+    private static let phrases: Set<String> = [
+        "в порядке", "хорошо", "понятно", "равно", "ясно", "нормально",
+        "будет хорошо", "будет в порядке", "получится", "готово", "так и есть"
+    ]
+    private static let leads: Set<String> = [
+        "у меня", "у тебя", "у нас", "у вас", "у него", "у неё", "у них",
+        "мне", "тебе", "нам", "вам", "ему", "ей", "им", "это", "тут", "здесь", "там"
+    ]
+
+    static func contextualChange(before caret: String, complete: Bool) -> Replacement? {
+        let span = caret.suffix(contextLimit)
+        guard span.count >= 8, span.contains(" ") else { return nil }
+        var body = span
+        while let last = body.last, " .,;:!?…»”".contains(last) { body.removeLast() }
+        guard let match = body.range(of: "все ", options: [.backwards, .caseInsensitive]),
+              phrases.contains(body[match.upperBound...].lowercased()) else { return nil }
+        let left = body[..<match.lowerBound]
+        let boundaries = ".!?…,:;—«“\n"
+        if let prior = left.last, !prior.isWhitespace && !boundaries.contains(prior) { return nil }
+        let lead = left.reversed().prefix { !boundaries.contains($0) }
+        let context = String(lead.reversed()).trimmingCharacters(in: .whitespaces).lowercased()
+        guard (lead.count < left.count || (complete && span.startIndex == caret.startIndex)),
+              context.isEmpty || leads.contains(context),
+              enabled, EnabledLanguages.contains(.ru) else { return nil }
+        let original = String(span[match.lowerBound...])
+        let exceptions = WordExceptions.words
+        guard ["все", "Все", "ВСЕ"].contains(String(original.prefix(3))),
+              !exceptions.contains("все"), !exceptions.contains(WordExceptions.normalize(original)) else { return nil }
+        let fixed = original.prefix(2) + (original.hasPrefix("ВСЕ") ? "Ё" : "ё") + original.dropFirst(3)
+        return Replacement(original: original, text: String(fixed), target: .ru, contextualYo: true)
+    }
 
     static func suggestion(for token: String) -> String? {
         guard enabled, token.count >= 2, token.allSatisfy(\.isLetter),

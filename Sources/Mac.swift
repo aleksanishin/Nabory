@@ -15,6 +15,7 @@ enum Layout {
 
     @discardableResult
     static func select(_ lang: Language, sound: Bool = true) -> Bool {
+        guard !IsSecureEventInputEnabled() else { return false }
         if current == lang { return true }
         for sourceID in lang.sourceIDs {
             let match = [kTISPropertyInputSourceID as String: sourceID] as CFDictionary
@@ -24,14 +25,18 @@ enum Layout {
                 || Unmanaged<CFBoolean>.fromOpaque(TISGetInputSourceProperty(target, kTISPropertyInputSourceIsEnabled)!).takeUnretainedValue() != kCFBooleanTrue {
                 _ = TISEnableInputSource(target)
             }
-            let ok = TISSelectInputSource(target) == noErr
-            if ok && sound { Sound.play() }
-            if ok { return true }
+            // A newly enabled source may not be ready until the next attempt.
+            if TISSelectInputSource(target) != noErr {
+                guard !IsSecureEventInputEnabled(), TISSelectInputSource(target) == noErr else { continue }
+            }
+            if sound { Sound.play() }
+            return true
         }
         return false
     }
 
     static func toggle() {
+        guard !IsSecureEventInputEnabled() else { return }
         guard let lang = current else { NSSound.beep(); return }
         var next = lang.next
         for _ in 0..<Language.allCases.count {
@@ -50,132 +55,75 @@ enum Sound {
 
     static func play() {
         guard enabled else { return }
-        (cached ?? NSSound(named: "Pop"))?.play()
+        guard let sound = cached else { return }
+        if sound.isPlaying { sound.stop() }
+        sound.play()
     }
 
-    private static let cached = NSSound(data: tick())
-
-    private static func tick() -> Data {
-        let rate = 44100
-        let count = Int(Double(rate) * 0.11)
-        var samples = [Int16](repeating: 0, count: count * 2)
-        for n in 0..<count {
-            let t = Double(n) / Double(rate)
-            let left = voice(t, delay: 0)
-            let right = voice(t, delay: 0.00035)
-            samples[n * 2] = Int16((max(-1, min(1, left)) * Double(Int16.max)).rounded())
-            samples[n * 2 + 1] = Int16((max(-1, min(1, right)) * Double(Int16.max)).rounded())
-        }
-        let dataSize = samples.count * 2
-        var data = Data()
-        data.reserveCapacity(44 + dataSize)
-        func ascii(_ value: String) { data.append(contentsOf: value.utf8) }
-        func u16(_ value: UInt16) {
-            var le = value.littleEndian
-            data.append(Data(bytes: &le, count: 2))
-        }
-        func u32(_ value: UInt32) {
-            var le = value.littleEndian
-            data.append(Data(bytes: &le, count: 4))
-        }
-        ascii("RIFF")
-        u32(UInt32(36 + dataSize))
-        ascii("WAVE")
-        ascii("fmt ")
-        u32(16)
-        u16(1)
-        u16(2)
-        u32(UInt32(rate))
-        u32(UInt32(rate * 4))
-        u16(4)
-        u16(16)
-        ascii("data")
-        u32(UInt32(dataSize))
-        samples.withUnsafeBytes { data.append(contentsOf: $0) }
-        return data
-    }
-
-    private static func voice(_ time: Double, delay: Double) -> Double {
-        click(time - delay, start: 0, amp: 0.36, freq: 2390, decay: 0.009)
-            + click(time - delay, start: 0.018, amp: 0.15, freq: 2360, decay: 0.008)
-            + click(time - delay, start: 0.033, amp: 0.13, freq: 2430, decay: 0.012)
-    }
-
-    private static func click(_ time: Double, start: Double, amp: Double, freq: Double, decay: Double) -> Double {
-        let dt = time - start
-        guard dt >= 0, dt < 0.05 else { return 0 }
-        let attack = min(1, dt / 0.0011)
-        let env = attack * exp(-dt / decay)
-        let tone = freq * (1 - 0.07 * min(1, dt / 0.03))
-        let body = sin(2 * .pi * tone * dt) + 0.26 * sin(4 * .pi * tone * dt)
-        var noise = 0.0
-        if dt < 0.0035 {
-            let bits = (UInt32(dt * 44100) &* 1_103_515_245 &+ 12_345) & 0x7fff
-            noise = (Double(bits) / 32768 * 2 - 1) * 0.16 * (1 - dt / 0.0035)
-        }
-        return amp * env * (body + noise)
-    }
+    private static let cached = Bundle.main.url(forResource: "Nabory", withExtension: "wav")
+        .flatMap { NSSound(contentsOf: $0, byReference: false) }
 }
 
 enum Exclusions {
-    private static let always = [
-        "com.apple.passwords", "com.apple.keychainaccess", "com.agilebits.", "com.1password.",
-        "com.bitwarden.", "org.keepassxc.", "com.apple.loginwindow", "com.apple.securityagent",
-        "com.parallels.", "com.microsoft.rdc", "com.apple.screensharing"
-    ]
-    private static let optional = [
-        "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.", "com.mitchellh.ghostty",
-        "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
-        "com.termius", "org.tabby", "com.panic.prompt", "com.apple.dt.xcode",
-        "com.microsoft.vscode", "com.visualstudio.code", "com.todesktop.230313mzl4w4u92",
-        "com.google.antigravity", "com.exafunction.windsurf", "com.jetbrains.", "com.sublimetext.",
-        "dev.zed.", "org.vim.", "org.gnu.emacs", "com.panic.nova", "com.barebones.bbedit",
-        "com.github.atom", "com.google.android.studio", "com.posit.", "org.rstudio."
+    // Credentials and system authentication are never user-configurable.
+    private static let protectedIDs = [
+        "com.apple.passwords", "com.apple.keychainaccess", "com.agilebits", "com.1password",
+        "com.bitwarden", "org.keepassxc", "com.apple.loginwindow", "com.apple.securityagent",
+        "com.apple.authorizationhost"
     ]
 
-    static var allowedIDs: Set<String> {
-        get { Set((UserDefaults.standard.stringArray(forKey: "allowedExcludedApps") ?? []).map { $0.lowercased() }) }
-        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "allowedExcludedApps") }
+    // The old allow list only overrode defaults. Its entries must stay enabled.
+    static var disabledIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "disabledApps") ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: "disabledApps") }
+    }
+
+    static var manualIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "manualApps") ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: "manualApps") }
+    }
+
+    static func canConfigure(_ bundle: String) -> Bool {
+        let id = bundle.lowercased()
+        return !id.isEmpty && !protectedIDs.contains { id == $0 || id.hasPrefix($0 + ".") }
     }
 
     static func blocked(_ bundle: String) -> Bool {
-        let id = bundle.lowercased()
-        if id.isEmpty || matches(id, always) { return true }
-        return matches(id, optional) && !allowedIDs.contains(id)
+        !canConfigure(bundle) || disabledIDs.contains(bundle.lowercased())
     }
 
-    static func canAllow(_ bundle: String) -> Bool {
+    static func setDisabled(_ disabled: Bool, for bundle: String) {
+        guard canConfigure(bundle) else { return }
         let id = bundle.lowercased()
-        return !id.isEmpty && !matches(id, always) && matches(id, optional)
+        if disabled {
+            manualIDs.remove(id)
+            disabledIDs.insert(id)
+        } else { disabledIDs.remove(id) }
     }
 
-    static func toggleAllowed(_ bundle: String) {
+    static func setManual(_ manual: Bool, for bundle: String) {
+        guard canConfigure(bundle) else { return }
         let id = bundle.lowercased()
-        guard canAllow(id) else { return }
-        var ids = allowedIDs
-        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
-        allowedIDs = ids
+        if manual {
+            disabledIDs.remove(id)
+            manualIDs.insert(id)
+        } else { manualIDs.remove(id) }
     }
 
-    static func candidates() -> [(id: String, name: String)] {
-        var seen = Set<String>()
-        var result: [(id: String, name: String)] = []
+    static func candidates(prioritizing chosen: Set<String> = disabledIDs) -> [(id: String, name: String)] {
+        var names: [String: String] = [:]
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            guard let raw = app.bundleIdentifier else { continue }
-            let id = raw.lowercased()
-            guard canAllow(id), seen.insert(id).inserted else { continue }
-            result.append((id, app.localizedName ?? raw))
+            guard let raw = app.bundleIdentifier, canConfigure(raw) else { continue }
+            names[raw.lowercased()] = app.localizedName ?? raw
         }
-        for id in allowedIDs where seen.insert(id).inserted {
-            let name = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?
+        for id in disabledIDs.union(manualIDs) where names[id] == nil && canConfigure(id) {
+            names[id] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?
                 .deletingPathExtension().lastPathComponent ?? id
-            result.append((id, name))
         }
-        return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
-
-    private static func matches(_ id: String, _ prefixes: [String]) -> Bool {
-        prefixes.contains { id.hasPrefix($0) }
+        return names.map { (id: $0.key, name: $0.value) }.sorted {
+            if chosen.contains($0.id) != chosen.contains($1.id) { return chosen.contains($0.id) }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 }
 
@@ -187,10 +135,40 @@ struct Editor {
         guard !IsSecureEventInputEnabled() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
-        if let editor = readFocused(app) { return editor }
-        // Chrome exposes page text only after a full accessibility tree walk.
-        wake(app)
-        return readFocused(app)
+        if let field = readFocused(app) {
+            if field.isProtected { return nil }
+            if field.isEditor { return field }
+        }
+        // Some web and cross-platform controls expose focus only after AX is enabled.
+        // Never fetch values from unrelated controls in the window.
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard let field = readFocused(app), !field.isProtected else { return nil }
+        if field.isEditor { return field }
+        // A window alone is not a focused editor. Do not walk a whole chat or
+        // document tree looking for a child to edit.
+        if field.read(kAXRoleAttribute) as? String == kAXWindowRole { return nil }
+        // A composite control can report focus on the container instead of its editor.
+        // Only accept a child that reports keyboard focus itself.
+        var budget = 32
+        return field.focusedChild(depth: 4, budget: &budget)
+    }
+
+    private func focusedChild(depth: Int, budget: inout Int) -> Editor? {
+        guard depth > 0, budget > 0 else { return nil }
+        var objects: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, budget,
+                                             &objects) == .success,
+              let children = objects as? [AXUIElement] else { return nil }
+        for child in children {
+            guard budget > 0 else { break }
+            budget -= 1
+            let candidate = Editor(element: child)
+            if candidate.read(kAXFocusedAttribute) as? Bool == true, candidate.safe { return candidate }
+            if let role = candidate.read(kAXRoleAttribute) as? String,
+               ["AXGroup", "AXScrollArea", "AXWebArea", "AXSplitGroup"].contains(role),
+               let nested = candidate.focusedChild(depth: depth - 1, budget: &budget) { return nested }
+        }
+        return nil
     }
 
     private static func readFocused(_ app: AXUIElement) -> Editor? {
@@ -199,32 +177,14 @@ struct Editor {
               let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
         let editor = Editor(element: object as! AXUIElement)
         AXUIElementSetMessagingTimeout(editor.element, 0.12)
-        guard editor.safe else { return nil }
         return editor
     }
 
-    private static func wake(_ app: AXUIElement) {
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        walk(app, depth: 0)
-    }
-
-    private static func walk(_ element: AXUIElement, depth: Int) {
-        guard depth < 25 else { return }
-        AXUIElementSetMessagingTimeout(element, 0.5)
-        var names: CFArray?
-        if AXUIElementCopyAttributeNames(element, &names) == .success, let list = names as? [String] {
-            for name in list {
-                var value: CFTypeRef?
-                _ = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-            }
-        }
-        var children: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-              let list = children as? [AXUIElement] else { return }
-        for child in list.prefix(40) {
-            walk(child, depth: depth + 1)
-        }
+    static func protectedFocus(pid: pid_t) -> Bool {
+        if IsSecureEventInputEnabled() { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        return readFocused(app)?.isProtected == true
     }
 
     func read(_ key: String) -> CFTypeRef? {
@@ -233,13 +193,22 @@ struct Editor {
         return value
     }
 
-    var safe: Bool {
-        guard !IsSecureEventInputEnabled(),
-              let role = read(kAXRoleAttribute) as? String,
-              ["AXTextField", "AXTextArea", "AXComboBox"].contains(role) else { return false }
+    private var isProtected: Bool {
+        if IsSecureEventInputEnabled() { return true }
         let subrole = read(kAXSubroleAttribute) as? String ?? ""
-        return !subrole.localizedCaseInsensitiveContains("secure") && !subrole.localizedCaseInsensitiveContains("password")
+        if subrole.localizedCaseInsensitiveContains("secure") ||
+           subrole.localizedCaseInsensitiveContains("password") { return true }
+        return read("AXProtectedContent") as? Bool == true
     }
+
+    private var isEditor: Bool {
+        guard let role = read(kAXRoleAttribute) as? String else { return false }
+        if ["AXTextField", "AXTextArea", "AXComboBox"].contains(role) { return true }
+        // Accept a custom editor only when it explicitly advertises editable text.
+        return read("AXEditable") as? Bool == true && range != nil
+    }
+
+    var safe: Bool { !isProtected && isEditor }
 
     var range: CFRange? {
         guard let value = read(kAXSelectedTextRangeAttribute),
@@ -260,18 +229,35 @@ struct Editor {
     }
 
     func text(_ start: Int, _ length: Int) -> String? {
-        guard start >= 0, (1...4000).contains(length) else { return nil }
+        guard start >= 0, (1...4000).contains(length), safe else { return nil }
         var r = CFRange(location: start, length: length)
         guard let value = AXValueCreate(.cfRange, &r) else { return nil }
         var result: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
-                                                        value, &result) == .success,
-              let text = result as? String, text.utf16.count == length else { return nil }
-        return text
+        if AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                       value, &result) == .success,
+           let text = result as? String, text.utf16.count == length { return text }
+        if AXUIElementCopyParameterizedAttributeValue(element, kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                                                       value, &result) == .success,
+           let text = result as? NSAttributedString, text.length == length { return text.string }
+        // A few editors expose a caret and a plain value but no range provider.
+        // Bound this fallback to short fields and never write back the whole value.
+        guard start <= 4000 - length else { return nil }
+        if let count = read(kAXNumberOfCharactersAttribute) as? Int, count > 4000 { return nil }
+        guard let raw = read(kAXValueAttribute) as? String else { return nil }
+        return Self.substring(raw, start: start, length: length)
+    }
+
+    static func substring(_ value: String, start: Int, length: Int) -> String? {
+        guard start >= 0, (1...4000).contains(length), start <= 4000 - length,
+              value.utf16.count <= 4000, start + length <= value.utf16.count else { return nil }
+        let units = value.utf16
+        let lower = units.index(units.startIndex, offsetBy: start)
+        let upper = units.index(lower, offsetBy: length)
+        return String(units[lower..<upper])
     }
 
     var selection: (start: Int, length: Int, text: String)? {
-        guard let range, range.length > 0, range.length <= 4000 else { return nil }
+        guard safe, let range, range.length > 0, range.length <= 4000 else { return nil }
         let selected = read(kAXSelectedTextAttribute) as? String
         let value = (selected?.utf16.count == range.length ? selected : nil) ?? text(range.location, range.length)
         guard let value, value.utf16.count == range.length else { return nil }
@@ -279,6 +265,7 @@ struct Editor {
     }
 
     func select(_ start: Int, _ length: Int) -> Bool {
+        guard safe else { return false }
         var r = CFRange(location: start, length: length)
         guard let value = AXValueCreate(.cfRange, &r) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
@@ -295,17 +282,14 @@ struct Editor {
             _ = select(start, text.utf16.count)
             return true
         }
-        guard selection?.text == original || self.text(start, original.utf16.count) == original else { return false }
-        _ = select(start, original.utf16.count)
-        _ = insert(text)
+        guard let selected = selection, selected.start == start, selected.text == original,
+              insert(text) else { return false }
         if waitForSelection(text, start: start) {
             _ = select(start, text.utf16.count)
             return true
         }
-        guard self.text(start, original.utf16.count) == original else { return false }
-        _ = select(start, original.utf16.count)
-        _ = postKey(51)
-        _ = insert(text)
+        guard let remaining = selection, remaining.start == start, remaining.text == original,
+              postKey(51), insert(text) else { return false }
         if waitForSelection(text, start: start) {
             _ = select(start, text.utf16.count)
             return true
@@ -323,20 +307,42 @@ struct Editor {
 
     // Automatic correction still refuses a selection made by the user.
     // Some apps report a successful AX write and leave the text unchanged.
-    func replace(_ change: Replacement, at end: Int) -> Bool {
+    func replace(_ change: Replacement, at end: Int, allowSelectionFallback: Bool = true) -> Bool {
         let size = change.original.utf16.count
         let start = end - size
         guard size == change.text.utf16.count, size > 0, start >= 0,
               safe, caret == end, string(start, size) == change.original else { return false }
-        if replaceByAccessibility(change, start: start, size: size, end: end) {
-            _ = select(start + change.text.utf16.count, 0)
+        // Keep unchanged letters, spaces and their formatting in place. Validate the
+        // full word first, and keep the original caret as the undo boundary.
+        let edit = Self.changedRange(change)
+        if replaceByAccessibility(edit.change, start: start + edit.offset,
+                                  size: edit.change.original.utf16.count, end: end) {
+            _ = select(end, 0)
             return true
         }
         if caret != end { _ = select(end, 0) }
-        guard caret == end, string(start, size) == change.original else { return false }
+        guard allowSelectionFallback, caret == end, string(start, size) == change.original else { return false }
         guard replaceBySelection(change, start: start, size: size, end: end) else { return false }
         _ = select(start + change.text.utf16.count, 0)
         return true
+    }
+
+    static func changedRange(_ change: Replacement) -> (offset: Int, change: Replacement) {
+        var old = change.original[...], new = change.text[...]
+        var offset = 0
+        while let first = old.first, first == new.first,
+              first.utf16.count == new.first?.utf16.count {
+            offset += first.utf16.count
+            old.removeFirst()
+            new.removeFirst()
+        }
+        while let last = old.last, last == new.last,
+              last.utf16.count == new.last?.utf16.count {
+            old.removeLast()
+            new.removeLast()
+        }
+        guard !old.isEmpty, !new.isEmpty, old.utf16.count == new.utf16.count else { return (0, change) }
+        return (offset, Replacement(original: String(old), text: String(new), target: change.target))
     }
 
     private func replaceByAccessibility(_ change: Replacement, start: Int, size: Int, end: Int) -> Bool {
@@ -359,7 +365,7 @@ struct Editor {
 
     private func replaceBySelection(_ change: Replacement, start: Int, size: Int, end: Int) -> Bool {
         guard selectOriginal(change.original, start: start, size: size) else { return false }
-        _ = insert(change.text)
+        guard insert(change.text) else { return false }
         if waitUntil(change.text, start: start, size: size) { return true }
         // Safari can keep the caret in place and ignore a Unicode replacement of the selection.
         guard caret == end || range?.location == start, string(start, size) == change.original,
@@ -367,8 +373,7 @@ struct Editor {
             _ = select(end, 0)
             return false
         }
-        _ = postKey(51)
-        _ = insert(change.text)
+        guard postKey(51), insert(change.text) else { return false }
         if waitUntil(change.text, start: start, size: size) { return true }
         _ = select(end, 0)
         return false
@@ -377,8 +382,7 @@ struct Editor {
     private func selectOriginal(_ original: String, start: Int, size: Int) -> Bool {
         guard select(start, size) else { return false }
         for _ in 0..<8 {
-            if let selected = range, selected.location == start, selected.length == size,
-               (read(kAXSelectedTextAttribute) as? String ?? string(start, size)) == original {
+            if let selected = selection, selected.start == start, selected.length == size, selected.text == original {
                 return true
             }
             pause()
@@ -398,7 +402,17 @@ struct Editor {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.015))
     }
 
+    private var stillFocused: Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success,
+              let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid,
+              !Exclusions.blocked(app.bundleIdentifier ?? ""),
+              let current = Self.focused(pid: pid) else { return false }
+        return CFEqual(current.element, element)
+    }
+
     private func insert(_ text: String) -> Bool {
+        guard stillFocused else { return false }
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return false }
@@ -413,6 +427,7 @@ struct Editor {
     }
 
     private func postKey(_ code: CGKeyCode) -> Bool {
+        guard stillFocused else { return false }
         let source = CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else { return false }

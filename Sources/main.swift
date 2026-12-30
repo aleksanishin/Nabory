@@ -1,5 +1,7 @@
 import AppKit
+import Carbon
 import ServiceManagement
+import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private let engine = Engine()
@@ -7,7 +9,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
     private var item: NSStatusItem!
     private var window: NSWindow!
     private var settingsScroll: NSScrollView!
-    private let settingsContentHeight: CGFloat = 1060
+    private let settingsContentHeight: CGFloat = 458
+    private let tabKeys = ["general", "corrections", "keysTitle", "exceptions"]
+    private let tabs = NSSegmentedControl()
+    private let pages = NSTabView()
+    private let yoHint = NSTextField(labelWithString: "")
+    private let shortcutLabels = (0..<3).map { _ in NSTextField(labelWithString: "") }
+    private let shortcutValues = (0..<3).map { _ in NSTextField(labelWithString: "") }
     private var timer: Timer?
     private let status = NSTextField(labelWithString: "")
     private let hint = NSTextField(wrappingLabelWithString: "")
@@ -112,20 +120,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         let label = L.s("brand") + " · " + state
         item.button?.toolTip = label
         item.button?.setAccessibilityLabel(label)
-        status.textColor = ready ? .systemGreen : .labelColor
+        status.textColor = ready && !paused ? .systemGreen : .labelColor
         hint.stringValue = paused ? L.s("hintPaused") :
             !trusted ? L.s("hintAccess") :
             !ready ? L.s("hintRestart") :
             conflict ? L.s("hintConflict") :
             L.s("hintReady")
         action.title = paused ? L.s("actionResume") : trusted ? L.s("actionCheck") : L.s("actionAccess")
-        action.isHidden = ready
+        action.isHidden = ready && !paused
+        for (index, key) in tabKeys.enumerated() {
+            tabs.setLabel(L.s(key), forSegment: index)
+            pages.tabViewItem(at: index).label = L.s(key)
+        }
+        yoHint.stringValue = L.s("yoHint")
         modes.setLabel(L.s("modeAuto"), forSegment: 0)
         modes.setLabel(L.s("modeManual"), forSegment: 1)
         modes.selectedSegment = engine.manual ? 1 : 0
         descriptionLabel.stringValue = engine.manual
-            ? String(format: L.s("descManual"), Hotkeys.layout.display, L.s("replaceKey"))
-            : String(format: L.s("descAuto"), Hotkeys.layout.display, L.s("replaceKey"))
+            ? String(format: L.s("descManual"), Hotkeys.layout.display, replacementKey)
+            : String(format: L.s("descAuto"), Hotkeys.layout.display, replacementKey)
         example.placeholderString = engine.manual
             ? String(format: L.s("exampleManual"), Hotkeys.layout.display)
             : L.s("exampleAuto")
@@ -170,6 +183,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         removeException.isEnabled = exceptionsTable.selectedRow >= 0
     }
 
+    private var replacementKey: String {
+        let shortcut = Hotkeys.replace
+        return shortcut.doubleTap ? L.s("replaceKey") : shortcut.display
+    }
+
+    private var menuStatusKey: String {
+        if !engine.active { return "menuAccess" }
+        if IsSecureEventInputEnabled() { return "secureInput" }
+        if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier {
+            if Exclusions.blocked(id) { return "appDisabled" }
+            if Editor.protectedFocus(pid: app.processIdentifier) { return "secureInput" }
+            if engine.layoutOnlyForCurrentApp { return "noEditor" }
+            if Exclusions.manualIDs.contains(id.lowercased()) { return "modeManual" }
+        }
+        return engine.manual ? "modeManual" : "menuReady"
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         refresh()
         menu.removeAllItems()
@@ -179,44 +209,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
             entry.target = self
             entry.state = checked ? .on : .off
         }
-        add(L.s("brand") + "  ·  " + (paused ? L.s("menuPaused") : engine.active ? L.s("menuReady") : L.s("menuAccess")), nil)
+        let statusKey = menuStatusKey
+        let shortcutsAvailable = !["appDisabled", "secureInput", "menuAccess"].contains(statusKey)
+        add(L.s("brand") + "  ·  " + L.s(paused ? "menuPaused" : statusKey), nil)
         menu.addItem(.separator())
         add(L.s("modeAuto"), #selector(automatic), checked: !engine.manual)
         add(L.s("modeManual"), #selector(manual), checked: engine.manual)
         menu.addItem(.separator())
-        add(L.s("menuSwitch") + "  ·  " + Hotkeys.layout.display, #selector(toggleLayout))
-        menu.addItem(.separator())
-        add(L.s("sound"), #selector(toggleSound), checked: Sound.enabled)
-        menu.addItem(.separator())
-        add(L.s("languageHeader"), nil)
-        for language in InterfaceLanguage.allCases {
-            let entry = menu.addItem(withTitle: language.nativeName, action: #selector(setInterfaceLanguage), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = language.rawValue
-            entry.state = InterfaceLanguage.current == language ? .on : .off
-        }
-        menu.addItem(.separator())
-        add(L.s("allowHeader"), nil)
-        let candidates = Exclusions.candidates()
-        if candidates.isEmpty {
-            add(L.s("allowEmpty"), nil)
-        } else {
-            for app in candidates {
-                let entry = menu.addItem(withTitle: app.name, action: #selector(toggleAllowedApp), keyEquivalent: "")
-                entry.target = self
-                entry.representedObject = app.id
-                entry.state = Exclusions.allowedIDs.contains(app.id) ? .on : .off
+        if shortcutsAvailable {
+            let layoutKey = Hotkeys.layout.display
+            add(L.s("menuSwitch") + "  ·  " + layoutKey, #selector(toggleLayout))
+            if statusKey != "noEditor" {
+                add(L.s("manualReplace") + "  ·  " + replacementKey, #selector(replaceFromMenu))
             }
+            if statusKey == "menuReady" && !paused {
+                add(String(format: L.s("undoAfterSwitch"), layoutKey), nil)
+                add(String(format: L.s("rememberAfterUndo"), layoutKey), nil)
+            }
+            menu.addItem(.separator())
         }
+        add(L.s(Sound.enabled ? "muteSound" : "enableSound"), #selector(toggleSound))
         menu.addItem(.separator())
-        add(paused ? L.s("resume") : L.s("pause"), #selector(pause))
+        addAppRules(to: menu, manual: true)
+        addAppRules(to: menu, manual: false)
+        menu.addItem(.separator())
+        let pauseTitle = L.s(paused ? "resume" : "pause")
+        add(shortcutsAvailable ? pauseTitle + "  ·  " + L.s("bothShifts") : pauseTitle, #selector(pause))
         add(L.s("settings"), #selector(show))
         add(L.s("quit"), #selector(quit))
     }
 
+    private func addAppRules(to menu: NSMenu, manual: Bool) {
+        let selected = manual ? Exclusions.manualIDs : Exclusions.disabledIDs
+        let title = L.s(manual ? "manualApps" : "disabledApps") + (selected.isEmpty ? "" : " (\(selected.count))")
+        let apps = NSMenu(title: title)
+        let parent = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+        parent.submenu = apps
+        let choose = apps.addItem(withTitle: L.s("chooseApp"), action: #selector(chooseApps(_:)), keyEquivalent: "")
+        choose.target = self
+        choose.tag = manual ? 1 : 0
+        var lastChecked: Bool?
+        for app in Exclusions.candidates(prioritizing: selected) {
+            let checked = selected.contains(app.id)
+            if lastChecked != checked { apps.addItem(.separator()) }
+            lastChecked = checked
+            let entry = apps.addItem(withTitle: app.name, action: #selector(toggleAppRule), keyEquivalent: "")
+            entry.target = self
+            entry.tag = choose.tag
+            entry.representedObject = app.id
+            entry.state = checked ? .on : .off
+        }
+    }
+
     @objc private func automatic() { engine.manual = false; paused = false; refresh() }
     @objc private func manual() { engine.manual = true; paused = false; refresh() }
-    @objc private func toggleLayout() { engine.reset(); Layout.toggle() }
+    @objc private func replaceFromMenu() {
+        guard let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        DispatchQueue.main.async { [weak self] in self?.engine.replaceFromMenu(owner: owner) }
+    }
+    @objc private func toggleLayout() {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              !Exclusions.blocked(app.bundleIdentifier ?? ""),
+              !Editor.protectedFocus(pid: app.processIdentifier) else { return }
+        engine.reset()
+        Layout.toggle()
+    }
     @objc private func pause() { paused.toggle(); refresh() }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func setMode() { if modes.selectedSegment == 0 { automatic() } else { manual() } }
@@ -234,31 +291,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
 
     @objc private func toggleSound() {
         Sound.enabled.toggle()
+        if Sound.enabled { Sound.play() }
         refresh()
     }
 
-    @objc private func setInterfaceLanguage(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let language = InterfaceLanguage(rawValue: raw) else { return }
-        InterfaceLanguage.current = language
-        refresh()
-    }
-
-    @objc private func toggleAllowedApp(_ sender: NSMenuItem) {
+    @objc private func toggleAppRule(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        Exclusions.toggleAllowed(id)
+        if sender.tag == 1 { Exclusions.setManual(sender.state != .on, for: id) }
+        else { Exclusions.setDisabled(sender.state != .on, for: id) }
         engine.reset()
-        refresh()
     }
 
-    @objc private func setSound() {
-        Sound.enabled = sound.state == .on
-        refresh()
+    @objc private func chooseApps(_ sender: NSMenuItem) {
+        let manual = sender.tag == 1
+        let panel = NSOpenPanel()
+        panel.title = L.s(manual ? "manualApps" : "disabledApps")
+        panel.prompt = L.s(manual ? "modeManual" : "disable")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let id = Bundle(url: url)?.bundleIdentifier {
+                if manual { Exclusions.setManual(true, for: id) }
+                else { Exclusions.setDisabled(true, for: id) }
+            }
+        }
+        engine.reset()
     }
 
     private func refreshKeys() {
         keysTitle.stringValue = L.s("keysTitle")
         keyLabel.stringValue = L.s("keyMain")
-        keyHint.stringValue = L.s("keyHint") + " " + L.s("replaceHint")
+        keyHint.stringValue = L.s("keyHint")
+        for (i, title) in ["menuSwitch", "manualReplace", "pause"].enumerated() {
+            shortcutLabels[i].stringValue = L.s(title)
+        }
+        for (i, value) in [Hotkeys.layout.display, replacementKey, L.s("bothShifts")].enumerated() {
+            shortcutValues[i].stringValue = value
+        }
         keysReset.title = L.s("keyReset")
         layoutChange.title = recordingSlot == "layout" ? L.s("keyPress") : L.s("keyChange")
         let titles = ["Control", "Option", "Command", "Caps Lock", L.s("keyCustom")]
@@ -535,6 +607,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         fitWindow()
     }
 
+    @objc private func switchTab() {
+        guard tabKeys.indices.contains(tabs.selectedSegment) else { return }
+        window.makeFirstResponder(nil)
+        if recordingSlot != nil { stopRecording(); refreshKeys() }
+        pages.selectTabViewItem(at: tabs.selectedSegment)
+        window.recalculateKeyViewLoop()
+        scrollSettingsToTop()
+    }
+
     private func buildWindow(appIcon: NSImage) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 478, height: settingsContentHeight),
                           styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -554,96 +635,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         scroll.autoresizingMask = [.width, .height]
         window.contentView = scroll
         settingsScroll = scroll
+        var container = box
         func place(_ view: NSView, _ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ height: CGFloat) {
-            view.frame = NSRect(x: x, y: box.bounds.height - top - height, width: width, height: height)
-            box.addSubview(view)
+            view.frame = NSRect(x: x, y: container.bounds.height - top - height, width: width, height: height)
+            container.addSubview(view)
+        }
+        func separator(_ top: CGFloat) {
+            let rule = NSBox()
+            rule.boxType = .separator
+            place(rule, 26, top, 426, 1)
+        }
+        func page(_ key: String) {
+            let item = NSTabViewItem(identifier: key)
+            container = NSView(frame: pages.contentRect)
+            item.view = container
+            pages.addTabViewItem(item)
         }
         let icon = NSImageView(image: appIcon)
         icon.imageScaling = .scaleProportionallyUpOrDown
-        place(icon, 22, 32, 68, 68)
-        titleLabel.font = .systemFont(ofSize: 26, weight: .bold)
-        place(titleLabel, 100, 37, 340, 34)
-        status.font = .systemFont(ofSize: 13, weight: .medium)
-        place(status, 100, 73, 350, 21)
+        place(icon, 22, 26, 52, 52)
+        titleLabel.font = .systemFont(ofSize: 21, weight: .semibold)
+        place(titleLabel, 83, 28, 364, 27)
+        status.font = .systemFont(ofSize: 12, weight: .medium)
+        place(status, 84, 55, 225, 20)
         hint.textColor = .secondaryLabelColor
-        place(hint, 30, 111, 418, 58)
+        hint.font = .systemFont(ofSize: 12)
         action.bezelStyle = .rounded
         action.target = self
         action.action = #selector(openAccess)
         action.keyEquivalent = "\r"
-        place(action, 24, 166, 242, 34)
-        let rule = NSBox()
-        rule.boxType = .separator
-        place(rule, 30, 211, 418, 1)
+        place(action, 309, 38, 148, 32)
+        tabs.segmentCount = tabKeys.count
+        tabs.trackingMode = .selectOne
+        tabs.segmentDistribution = .fillProportionally
+        tabs.selectedSegment = 0
+        tabs.target = self
+        tabs.action = #selector(switchTab)
+        place(tabs, 23, 86, 432, 30)
+        pages.tabViewType = .noTabsNoBorder
+        pages.drawsBackground = false
+        place(pages, 0, 130, 478, 328)
+
+        page("general")
+        descriptionLabel.textColor = .secondaryLabelColor
+        descriptionLabel.font = .systemFont(ofSize: 12)
         modes.target = self
         modes.action = #selector(setMode)
         modes.segmentDistribution = .fillEqually
-        place(modes, 28, 230, 422, 30)
-        place(descriptionLabel, 30, 274, 418, 56)
+        place(modes, 23, 4, 432, 30)
+        place(descriptionLabel, 26, 42, 426, 35)
         example.font = .systemFont(ofSize: 15)
         example.bezelStyle = .roundedBezel
         example.isAutomaticTextCompletionEnabled = false
-        place(example, 28, 340, 422, 32)
+        place(example, 25, 85, 428, 30)
+        separator(132)
         login.target = self
         login.action = #selector(toggleLogin)
-        place(login, 28, 393, 400, 22)
+        place(login, 24, 148, 430, 22)
         sound.target = self
-        sound.action = #selector(setSound)
-        place(sound, 28, 418, 400, 22)
+        sound.action = #selector(toggleSound)
+        place(sound, 24, 177, 430, 22)
         languageLabel.font = .systemFont(ofSize: 13)
-        place(languageLabel, 30, 450, 150, 20)
+        place(languageLabel, 26, 215, 200, 20)
         languagePopup.target = self
         languagePopup.action = #selector(chooseInterfaceLanguage)
-        place(languagePopup, 184, 446, 168, 26)
-        keysTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(keysTitle, 30, 484, 200, 18)
-        keysReset.bezelStyle = .rounded
-        keysReset.target = self
-        keysReset.action = #selector(resetKeys)
-        place(keysReset, 360, 480, 90, 26)
-        keyLabel.font = .systemFont(ofSize: 13)
-        place(keyLabel, 30, 512, 150, 20)
-        layoutPopup.target = self
-        layoutPopup.action = #selector(chooseLayoutKey)
-        place(layoutPopup, 184, 508, 150, 26)
-        layoutChange.bezelStyle = .rounded
-        layoutChange.target = self
-        layoutChange.action = #selector(recordLayoutKey)
-        place(layoutChange, 342, 507, 108, 28)
-        keyHint.font = .systemFont(ofSize: 12)
-        keyHint.textColor = .secondaryLabelColor
-        place(keyHint, 30, 540, 418, 48)
-        layoutsTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(layoutsTitle, 30, 596, 418, 18)
+        place(languagePopup, 277, 210, 178, 28)
+        separator(251)
+        place(hint, 26, 266, 426, 53)
+
+        page("corrections")
+        layoutsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        place(layoutsTitle, 26, 8, 425, 20)
         for button in [englishLayout, russianLayout, spanishLayout] {
             button.target = self
             button.action = #selector(setLayouts)
         }
-        place(englishLayout, 28, 618, 130, 22)
-        place(russianLayout, 168, 618, 130, 22)
-        place(spanishLayout, 308, 618, 140, 22)
-        paceTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(paceTitle, 30, 648, 418, 18)
+        place(englishLayout, 24, 35, 135, 22)
+        place(russianLayout, 170, 35, 135, 22)
+        place(spanishLayout, 314, 35, 140, 22)
+        paceTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        place(paceTitle, 26, 80, 425, 20)
         pace.target = self
         pace.action = #selector(setPace)
         pace.segmentDistribution = .fillEqually
-        place(pace, 28, 670, 422, 28)
+        place(pace, 23, 105, 432, 29)
         spelling.target = self
         spelling.action = #selector(setSpelling)
-        place(spelling, 28, 706, 400, 22)
+        place(spelling, 24, 157, 430, 22)
         yoFix.target = self
         yoFix.action = #selector(setYoFix)
-        place(yoFix, 28, 730, 400, 22)
+        place(yoFix, 24, 190, 430, 22)
+        yoHint.font = .systemFont(ofSize: 12)
+        yoHint.textColor = .secondaryLabelColor
+        place(yoHint, 46, 218, 406, 20)
+        separator(254)
         diagnostics.target = self
         diagnostics.action = #selector(setDiagnostics)
-        place(diagnostics, 28, 754, 400, 22)
-        exceptionsTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        place(exceptionsTitle, 30, 786, 418, 18)
+        place(diagnostics, 24, 273, 430, 22)
+
+        page("keysTitle")
+        keysTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        place(keysTitle, 26, 8, 260, 20)
+        keysReset.bezelStyle = .rounded
+        keysReset.target = self
+        keysReset.action = #selector(resetKeys)
+        place(keysReset, 349, 2, 106, 28)
+        keyLabel.font = .systemFont(ofSize: 13)
+        place(keyLabel, 26, 52, 132, 21)
+        layoutPopup.target = self
+        layoutPopup.action = #selector(chooseLayoutKey)
+        place(layoutPopup, 162, 46, 169, 28)
+        layoutChange.bezelStyle = .rounded
+        layoutChange.target = self
+        layoutChange.action = #selector(recordLayoutKey)
+        place(layoutChange, 340, 46, 115, 28)
+        keyHint.font = .systemFont(ofSize: 12)
+        keyHint.textColor = .secondaryLabelColor
+        place(keyHint, 26, 88, 425, 42)
+        separator(138)
+        for i in shortcutLabels.indices {
+            let top = CGFloat(156 + i * 48)
+            let value = shortcutValues[i]
+            value.font = .systemFont(ofSize: 13, weight: .medium)
+            value.alignment = .right
+            place(shortcutLabels[i], 26, top, 239, 21)
+            place(value, 267, top, 185, 21)
+            if i < 2 { separator(top + 31) }
+        }
+
+        page("exceptions")
+        exceptionsTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        place(exceptionsTitle, 26, 8, 425, 20)
         exceptionsHint.font = .systemFont(ofSize: 12)
         exceptionsHint.textColor = .secondaryLabelColor
-        place(exceptionsHint, 30, 806, 418, 32)
+        place(exceptionsHint, 26, 32, 426, 34)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("word"))
-        column.width = 400
+        column.width = 398
+        column.resizingMask = .autoresizingMask
         exceptionsTable.addTableColumn(column)
         exceptionsTable.headerView = nil
         exceptionsTable.delegate = self
@@ -654,32 +782,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabl
         exceptionsScroll.hasVerticalScroller = true
         exceptionsScroll.borderType = .bezelBorder
         exceptionsScroll.drawsBackground = true
-        place(exceptionsScroll, 28, 842, 422, 72)
+        place(exceptionsScroll, 26, 74, 426, 116)
         exceptionField.placeholderString = L.s("exceptionPlaceholder")
         exceptionField.font = .systemFont(ofSize: 13)
         exceptionField.target = self
         exceptionField.action = #selector(addExceptionWord)
-        place(exceptionField, 28, 924, 168, 24)
+        place(exceptionField, 26, 201, 222, 25)
         addException.bezelStyle = .rounded
         addException.target = self
         addException.action = #selector(addExceptionWord)
-        place(addException, 202, 922, 78, 28)
+        place(addException, 255, 199, 97, 28)
         removeException.bezelStyle = .rounded
         removeException.target = self
         removeException.action = #selector(removeExceptionWord)
         removeException.isEnabled = false
-        place(removeException, 284, 922, 78, 28)
+        place(removeException, 355, 199, 100, 28)
         importWords.bezelStyle = .rounded
         importWords.target = self
         importWords.action = #selector(importExceptionWords)
-        place(importWords, 366, 922, 84, 28)
+        place(importWords, 23, 240, 111, 28)
         exportWords.bezelStyle = .rounded
         exportWords.target = self
         exportWords.action = #selector(exportExceptionWords)
-        place(exportWords, 28, 958, 100, 28)
+        place(exportWords, 137, 240, 111, 28)
         foot.font = .systemFont(ofSize: 12)
         foot.textColor = .secondaryLabelColor
-        place(foot, 30, 996, 418, 40)
+        place(foot, 26, 282, 426, 36)
+        pages.selectTabViewItem(at: 0)
     }
 }
 

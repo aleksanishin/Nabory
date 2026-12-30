@@ -9,6 +9,7 @@ xcrun swiftc -module-cache-path "$PWD/.build/cache" Resources/Icon.swift -o .bui
 .build/icon
 iconutil -c icns .build/Smena.iconset -o "$app/Contents/Resources/Smena.icns"
 fi
+cp Resources/Nabory.wav "$app/Contents/Resources/"
 cp Resources/Info.plist "$app/Contents/"
 for lang in en ru es; do
   mkdir -p "$app/Contents/Resources/$lang.lproj"

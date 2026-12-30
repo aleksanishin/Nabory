@@ -3,6 +3,9 @@ import Foundation
 extension Converter {
     func correction(before caret: String, complete: Bool, source: Language,
                     manual: Bool = false, finished: Bool = false) -> Replacement? {
+        if !manual, source == .ru, let change = YoFix.contextualChange(before: caret, complete: complete) {
+            return change
+        }
         var prefix = caret[...]
         var suffix = ""
         if manual || finished {
@@ -42,15 +45,19 @@ extension Converter {
                     change = Replacement(original: token, text: alt, target: fallback)
                 }
             } else {
-                if let auto = suggest(token, from: source, finished: finished) {
-                    change = auto
+                let normalized = StuckShift.fix(token)
+                // A second capital must not hide a layout error (GHbdtn → Привет).
+                if let auto = suggest(normalized ?? token, from: source, finished: finished) {
+                    change = Replacement(original: token, text: auto.text, target: auto.target)
+                } else if let fixed = normalized, !WordExceptions.contains(token),
+                          EnabledLanguages.contains(source),
+                          finished || known(fixed.lowercased(), source) {
+                    change = Replacement(original: token, text: fixed, target: source)
                 } else if finished, EnabledLanguages.contains(source), !TokenGuard.isProtected(token),
                           let fixed = SpellingFix.suggestion(for: token, language: source, known: known) {
                     change = Replacement(original: token, text: fixed, target: source)
-                } else if finished, let fixed = YoFix.suggestion(for: token) {
+                } else if finished, source == .ru, EnabledLanguages.contains(.ru), let fixed = YoFix.suggestion(for: token) {
                     change = Replacement(original: token, text: fixed, target: .ru)
-                } else if finished, let fixed = StuckShift.fix(token) {
-                    change = Replacement(original: token, text: fixed, target: source)
                 } else {
                     return nil
                 }

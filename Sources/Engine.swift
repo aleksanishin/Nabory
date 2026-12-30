@@ -11,6 +11,7 @@ private func keyboardCallback(proxy: CGEventTapProxy, type: CGEventType,
 }
 
 final class Engine {
+    private let field = FieldAccess()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var layoutTap = ModifierTap()
@@ -24,6 +25,8 @@ final class Engine {
     private var capturedChord: Int64?
     private var pid: pid_t = -1
     private var length = 0
+    // A count, never a buffer of typed text. Reset on navigation, clicks and edits.
+    private var typedSpan = 0
     private var pending: DispatchWorkItem?
     private var expire: DispatchWorkItem?
     private var undo: (editor: Editor, change: Replacement, previous: Language, start: Int)?
@@ -43,7 +46,15 @@ final class Engine {
         }
     }
 
-    var paused = false
+    private var manualInApp = false
+    private var manualOnly: Bool { manual || manualInApp || editorUnavailable }
+    private var editorUnavailable: Bool { field.mode == .layoutOnly }
+    var layoutOnlyForCurrentApp: Bool {
+        field.lastDecision == .layoutOnly && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+    var paused = false {
+        didSet { if oldValue != paused { reset() } }
+    }
     var onPauseToggle: (() -> Void)?
 
     var active: Bool {
@@ -80,7 +91,8 @@ final class Engine {
         tap = nil
     }
 
-    func reset() {
+    func reset(keepField: Bool = false) {
+        if keepField { field.cancelEdit() } else { field.reset(clearStatus: true) }
         pending?.cancel()
         expire?.cancel()
         undo = nil
@@ -89,34 +101,51 @@ final class Engine {
         pendingException = nil
         rejectFresh = false
         length = 0
+        typedSpan = 0
         skipWord = false
         held.removeAll()
         layoutTap.cancel()
         undoTap.cancel()
         replaceTap.cancel()
         doubleShift.cancel()
+        leftShift = false
+        rightShift = false
+        bothShifts = false
+        capturedSpace = false
+        capturedChord = nil
     }
 
     private func allowed() -> Bool {
         guard !IsSecureEventInputEnabled(),
               let app = NSWorkspace.shared.frontmostApplication,
               !Exclusions.blocked(app.bundleIdentifier ?? "") else { reset(); return false }
-        if pid != app.processIdentifier {
+        let appManual = Exclusions.manualIDs.contains(app.bundleIdentifier?.lowercased() ?? "")
+        if pid != app.processIdentifier || manualInApp != appManual {
+            manualInApp = appManual
             reset()
             pid = app.processIdentifier
         }
         return true
     }
 
-    // Only count physical keys. Get the actual word from an editable, nonsecure field.
+    private func shortcutAllowed() -> Bool {
+        allowed() && !Editor.protectedFocus(pid: pid)
+    }
+
+    // Only count physical keys. Get the actual word from a verified editable field.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             reset()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         }
-        guard type == .flagsChanged || type == .keyDown || type == .keyUp else { reset(); return false }
         if event.getIntegerValueField(.eventSourceUserData) == Editor.syntheticEventMarker { return false }
+        guard type == .flagsChanged || type == .keyDown || type == .keyUp else {
+            reset(keepField: true)
+            field.reset()
+            return false
+        }
+        guard allowed() else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         if replacing {
             if type == .keyDown { held.append((CGKeyCode(key), event.flags)) }
@@ -137,7 +166,13 @@ final class Engine {
         replaceTap.cancel()
         doubleShift.cancel()
         let mods = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn])
-        if Hotkeys.replace.matchesChord(key: key, flags: flags), allowed() {
+        field.cancelEdit()
+        // Focus may move by keyboard without a click or an app activation.
+        if key == kVK_Tab || key == kVK_Escape ||
+            (mods.contains(.maskCommand) && [kVK_ANSI_F, kVK_ANSI_L, kVK_ANSI_Grave].contains(Int(key))) {
+            field.reset(clearStatus: true)
+        }
+        if !editorUnavailable, Hotkeys.replace.matchesChord(key: key, flags: flags), shortcutAllowed() {
             if !capturedSpace {
                 capturedSpace = true
                 pending?.cancel()
@@ -145,14 +180,14 @@ final class Engine {
             }
             return true
         }
-        if Hotkeys.layout.matchesChord(key: key, flags: flags), allowed() {
+        if Hotkeys.layout.matchesChord(key: key, flags: flags), shortcutAllowed() {
             if capturedChord != key {
                 capturedChord = key
                 DispatchQueue.main.async { [weak self] in self?.switchLayoutOrReject() }
             }
             return true
         }
-        if Hotkeys.undo.matchesChord(key: key, flags: flags), Hotkeys.undo != Hotkeys.layout, !manual, allowed() {
+        if Hotkeys.undo.matchesChord(key: key, flags: flags), Hotkeys.undo != Hotkeys.layout, !manualOnly, shortcutAllowed() {
             if capturedChord != key {
                 capturedChord = key
                 DispatchQueue.main.async { [weak self] in self?.revert() }
@@ -161,29 +196,46 @@ final class Engine {
         }
         rejectFresh = false
         pendingException = nil
-        guard !manual, !paused else { return false }
+        guard !manualOnly, !paused else { return false }
         undoFresh = false
-        guard mods.subtracting(.maskShift).isEmpty, key <= 50, key != 36, key != 48, allowed() else {
-            reset()
+        guard mods.subtracting(.maskShift).isEmpty, key <= 50, key != 36, key != 48 else {
+            reset(keepField: true)
             return false
         }
         pending?.cancel()
         let space = key == 49
         let finish = space || key == 43 || key == 47 || key == 41 ||
             (flags.contains(.maskShift) && [18,22,26,44].contains(key))
+        typedSpan = min(YoFix.contextLimit, typedSpan + 1)
         let count = length + 1
         length = space ? 0 : min(49, count)
         defer { if space { skipWord = false } }
         guard !skipWord, count <= 44, count >= 4 || (finish && count >= 3) else { return false }
-        let task = DispatchWorkItem { [weak self] in self?.check(limit: count, finished: finish) }
+        let owner = pid
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.allowed(), self.pid == owner, !self.manualOnly, !self.paused else { return }
+            self.field.whenEditable(pid: owner) { [weak self] in
+                self?.check(limit: count, finished: finish)
+            }
+        }
         pending = task
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(24), execute: task)
         return false
     }
 
+    func replaceFromMenu(owner: pid_t) {
+        guard active, allowed(), pid == owner, !layoutOnlyForCurrentApp,
+              !Editor.protectedFocus(pid: owner) else { return }
+        pending?.cancel()
+        replaceByHand()
+    }
+
     private func replaceByHand() {
-        if convertSelection() { return }
-        check(limit: 48, finished: true, explicit: true)
+        let owner = pid
+        field.whenEditable(pid: owner) { [weak self] in
+            guard let self, self.allowed(), self.pid == owner, !self.convertSelection() else { return }
+            self.check(limit: 48, finished: true, explicit: true)
+        }
     }
 
     @discardableResult
@@ -210,6 +262,7 @@ final class Engine {
         Diagnostics.note("selection", length: change.original.count)
         skipWord = true
         length = 0
+        typedSpan = 0
         drainHeld()
         replacing = false
         drainHeld()
@@ -218,14 +271,41 @@ final class Engine {
 
     private func check(limit: Int, finished: Bool, explicit: Bool = false) {
         let owner = pid
-        guard allowed(), owner == pid, explicit || (!manual && !paused),
-              let current = Layout.current, let editor = Editor.focused(pid: pid),
-              let end = editor.caret, end > 0 else { return }
-        let start = max(0, end - min(limit + 1, 48))
-        guard let before = editor.string(start, end - start),
-              let change = converter.correction(before: before, complete: start == 0, source: current,
-                                                manual: explicit, finished: finished),
-              change.original.utf16.count <= limit,
+        guard allowed(), owner == pid, explicit || (!manualOnly && !paused),
+              let current = Layout.current else { return }
+        guard let editor = Editor.focused(pid: pid), let range = editor.range else {
+            field.unavailable()
+            return
+        }
+        let end = range.location
+        guard range.length == 0, end > 0 else { return }
+        let useContext = !explicit && current == .ru && typedSpan >= 8 && YoFix.enabled
+        let span = useContext ? max(limit, typedSpan) : limit
+        let start = max(0, end - min(span + 1, 48))
+        guard let before = editor.string(start, end - start) else {
+            field.unavailable()
+            return
+        }
+        guard let change = converter.correction(before: before, complete: start == 0, source: current,
+                                                manual: explicit, finished: finished) else { return }
+        if change.contextualYo {
+            guard useContext, change.original.utf16.count <= typedSpan else { return }
+            // Let the user finish the sentence. Further typing cancels this edit.
+            let task = DispatchWorkItem { [weak self] in
+                guard let self, self.allowed(), self.pid == owner, !self.manualOnly, !self.paused,
+                      Layout.current == .ru,
+                      let focused = Editor.focused(pid: owner), CFEqual(editor.element, focused.element),
+                      focused.caret == end,
+                      (focused.read(kAXNumberOfCharactersAttribute) as? Int) == end,
+                      let latest = focused.string(start, end - start),
+                      YoFix.contextualChange(before: latest, complete: start == 0) == change else { return }
+                _ = focused.replace(change, at: end, allowSelectionFallback: false)
+            }
+            pending = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(420), execute: task)
+            return
+        }
+        guard change.original.utf16.count <= limit,
               Layout.current == current, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
               let stillFocused = Editor.focused(pid: owner), CFEqual(stillFocused.element, editor.element) else { return }
         // Switch first so the rest of the word is typed in the new layout
@@ -238,6 +318,8 @@ final class Engine {
         let replaced = editor.replace(change, at: end)
         guard replaced else {
             replacing = false
+            field.unavailable()
+            Diagnostics.note("replace-failed", length: 0)
             if layoutChanged { _ = Layout.select(current, sound: false) }
             drainHeld()
             return
@@ -245,7 +327,7 @@ final class Engine {
         if layoutChanged { Sound.play() }
         Diagnostics.note(explicit ? "manual" : layoutChanged ? "layout" : "spelling", length: change.original.count)
         if explicit { CorrectionMemory.accept(change) }
-        if !manual {
+        if !manualOnly {
             undo = (editor, change, current, end - change.text.utf16.count)
             undoFresh = true
             undoAutomatic = !explicit && layoutChanged
@@ -262,13 +344,16 @@ final class Engine {
         }
         skipWord = change.text.last?.isWhitespace != true
         length = 0
+        typedSpan = 0
         drainHeld()
         replacing = false
         drainHeld()
     }
 
     private func switchLayoutOrReject() {
-        if !manual, rejectFresh, let word = pendingException {
+        let owner = pid
+        guard shortcutAllowed(), owner == pid else { return }
+        if !manualOnly, rejectFresh, let word = pendingException {
             WordExceptions.remember(word)
             pendingException = nil
             rejectFresh = false
@@ -276,13 +361,13 @@ final class Engine {
             Diagnostics.note("exception", length: word.count)
             return
         }
-        if !manual, undoFresh, undoAutomatic, revert() { return }
+        if !manualOnly, undoFresh, undoAutomatic, revert() { return }
         Layout.toggle()
     }
 
     @discardableResult
     private func revert() -> Bool {
-        guard let last = undo, Layout.current == last.change.target,
+        guard allowed(), let last = undo, Layout.current == last.change.target,
               let editor = Editor.focused(pid: pid), CFEqual(editor.element, last.editor.element),
               let end = editor.caret, let current = editor.string(last.start, end - last.start),
               let back = last.change.reversed(in: current, previous: last.previous) else { return false }
@@ -365,13 +450,16 @@ final class Engine {
             if both && !bothShifts {
                 bothShifts = true
                 doubleShift.cancel()
-                DispatchQueue.main.async { [weak self] in self?.onPauseToggle?() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.shortcutAllowed() else { return }
+                    self.onPauseToggle?()
+                }
                 return false
             }
             if !both { bothShifts = false }
             let others: CGEventFlags = [.maskAlternate, .maskCommand, .maskControl, .maskSecondaryFn]
             let alone = flags.intersection(others).isEmpty
-            if Hotkeys.replace.doubleTap, doubleShift.update(down: down, alone: alone, both: both, time: now) {
+            if !editorUnavailable, Hotkeys.replace.doubleTap, doubleShift.update(down: down, alone: alone, both: both, time: now) {
                 pending?.cancel()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.allowed() else { return }
@@ -381,16 +469,18 @@ final class Engine {
             return false
         }
         if Hotkeys.layout.tap == .caps, key == 57 {
+            guard shortcutAllowed() else { return false }
             layoutTap.cancel()
             undoTap.cancel()
-            if now - lastCaps > 0.35, allowed() {
+            if now - lastCaps > 0.35 {
                 lastCaps = now
                 DispatchQueue.main.async { [weak self] in self?.switchLayoutOrReject() }
             }
             return true
         }
-        if Hotkeys.undo.tap == .caps, Hotkeys.layout.tap != .caps, key == 57, !manual {
-            if now - lastCaps > 0.35, allowed() {
+        if Hotkeys.undo.tap == .caps, Hotkeys.layout.tap != .caps, key == 57, !manualOnly {
+            guard shortcutAllowed() else { return false }
+            if now - lastCaps > 0.35 {
                 lastCaps = now
                 DispatchQueue.main.async { [weak self] in self?.revert() }
             }
@@ -430,7 +520,7 @@ final class Engine {
                 self.replaceByHand()
             } else if Hotkeys.layout.tap?.keyCodes.contains(key) == true {
                 self.switchLayoutOrReject()
-            } else if !self.manual {
+            } else if !self.manualOnly {
                 self.revert()
             }
         }

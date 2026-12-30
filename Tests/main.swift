@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 var checks = 0
 var errors = 0
@@ -117,12 +118,45 @@ expect(converter.convertSelection("ghbdtn rfr ltkf", current: .en)?.text == "п�
 expect(converter.convertSelection("руддщ цщкдв", current: .ru)?.text == "hello world", "select russian to english")
 expect(StuckShift.fix("ПРивет") == "Привет", "stuck shift russian")
 expect(StuckShift.fix("HEllo") == "Hello", "stuck shift english")
+expect(StuckShift.fix("ABcde12!") == nil, "leave mixed strings alone")
+expect(StuckShift.fix("GHbdtn2026") == nil, "skip second capital before digits")
 expect(StuckShift.fix("ПРИВЕТ") == nil, "all caps stay")
 let savedYo = YoFix.enabled
 YoFix.enabled = true
 expect(converter.correction(before: "еще ", complete: true, source: .ru, finished: true)?.text == "ещё ", "yo еще")
 expect(converter.correction(before: "все ", complete: true, source: .ru, finished: true) == nil, "все stays")
+for (input, expected) in [
+    ("все в порядке", "всё в порядке"), ("Все в порядке! ", "Всё в порядке! "),
+    ("ВСЕ РАВНО", "ВСЁ РАВНО"), ("все понятно.", "всё понятно."),
+    ("все хорошо ", "всё хорошо "), ("У меня все в порядке", "У меня всё в порядке"),
+    ("Ну, все ясно", "Ну, всё ясно"), ("все будет хорошо", "всё будет хорошо")
+] {
+    let c = converter.correction(before: input, complete: true, source: .ru, finished: input.last == " ")
+    expect(c?.contextualYo == true && c.map { String(input.dropLast($0.original.count)) + $0.text } == expected, "contextual ё: " + input)
+    if let c { expect(Editor.changedRange(c).change.original.count == 1, "only edit the letter") }
+}
+for input in ["все", "все люди", "Все пришли вовремя", "мы все хорошо", "они все в порядке",
+              "все хорошо знают", "все равноценны", "вообще-все хорошо", "этовсе хорошо", "совсе хорошо", "всё равно"] {
+    expect(YoFix.contextualChange(before: input, complete: true) == nil, "preserve " + input)
+}
+expect(YoFix.contextualChange(before: "все хорошо", complete: false) == nil, "skip unknown left boundary")
+expect(YoFix.contextualChange(before: String(repeating: "текст ", count: 10000) + ". Все хорошо", complete: false)?.text == "Всё хорошо", "bounded context")
+WordExceptions.add("все")
+expect(YoFix.contextualChange(before: "все в порядке", complete: true) == nil, "honor ё exceptions")
+WordExceptions.remove("все")
+WordExceptions.add("всегда")
+expect(YoFix.contextualChange(before: "все хорошо", complete: true) != nil, "unrelated exception with same prefix")
+WordExceptions.remove("всегда")
+WordExceptions.add("все хорошо")
+expect(YoFix.contextualChange(before: "Все хорошо! ", complete: true) == nil, "phrase exception")
+WordExceptions.remove("все хорошо")
+let yoLanguages = EnabledLanguages.all
+EnabledLanguages.all = [.en, .es]
+expect(YoFix.contextualChange(before: "все в порядке", complete: true) == nil, "Russian disabled")
+EnabledLanguages.all = yoLanguages
+expect(converter.correction(before: "все в порядке", complete: true, source: .ru, manual: true)?.contextualYo != true, "manual conversion skips contextual ё")
 YoFix.enabled = false
+expect(YoFix.contextualChange(before: "все в порядке", complete: true) == nil, "contextual ё off")
 expect(converter.correction(before: "еще ", complete: true, source: .ru, finished: true) == nil, "yo off")
 YoFix.enabled = savedYo
 expect(converter.correction(before: "ПРивет ", complete: true, source: .ru, finished: true)?.text == "Привет ", "fix stuck shift")
@@ -181,24 +215,116 @@ WordExceptions.add("канешно")
 check("канешно", nil, .ru, end: true)
 WordExceptions.remove("канешно")
 SpellingFix.enabled = false
+CorrectionMemory.accept(Replacement(original: "ABcde12!", text: "example", target: .en))
+expect(CorrectionMemory.replacement(for: "ABcde12!") == nil, "never learn mixed input")
+CorrectionMemory.accept(Replacement(original: "пример", text: "abc123", target: .en))
+expect(CorrectionMemory.replacement(for: "пример") == nil, "never learn mixed output")
 CorrectionMemory.accept(Replacement(original: "лунашч", text: "keyfix", target: .en))
 check("лунашч", "keyfix", .ru, end: true)
 CorrectionMemory.reset()
 CorrectionPace.current = savedPace
 EnabledLanguages.all = savedLanguages.isEmpty ? Set(Language.allCases) : savedLanguages
 SpellingFix.enabled = savedSpelling
-let savedAllowed = Exclusions.allowedIDs
-Exclusions.allowedIDs = []
-for id in ["com.apple.Terminal","com.apple.dt.Xcode","com.todesktop.230313mzl4w4u92","com.microsoft.VSCode","com.googlecode.iterm2","com.apple.Passwords","com.google.antigravity"] {
-    expect(Exclusions.blocked(id), id)
+let savedManual = Exclusions.manualIDs
+Exclusions.manualIDs = []
+let savedDisabled = Exclusions.disabledIDs
+Exclusions.disabledIDs = []
+for id in ["com.apple.Terminal", "com.apple.dt.Xcode", "com.microsoft.VSCode", "com.googlecode.iterm2",
+           "com.apple.TextEdit", "com.apple.screensharing", "ru.oneme.desktop", "org.example.NewApp"] {
+    expect(!Exclusions.blocked(id), "enabled by default: " + id)
+    Exclusions.setDisabled(true, for: id)
+    expect(Exclusions.blocked(id.uppercased()), "disabled by bundle ID: " + id)
+    expect(!Exclusions.blocked(id + ".other"), "exclusion is exact")
+    Exclusions.setDisabled(false, for: id.lowercased())
+    expect(!Exclusions.blocked(id), "re-enabled: " + id)
 }
-expect(!Exclusions.blocked("com.apple.TextEdit"),"TextEdit")
-Exclusions.toggleAllowed("com.todesktop.230313mzl4w4u92")
-expect(!Exclusions.blocked("com.todesktop.230313mzl4w4u92"),"allow Grok Build")
-expect(Exclusions.blocked("com.apple.dt.Xcode"),"Xcode stays blocked")
-Exclusions.toggleAllowed("com.apple.Passwords")
-expect(Exclusions.blocked("com.apple.Passwords"),"passwords stay blocked")
-Exclusions.allowedIDs = savedAllowed
+Exclusions.setDisabled(true, for: "org.example.ClosedApp")
+Exclusions.setDisabled(true, for: "ru.oneme.desktop")
+expect(Exclusions.candidates().filter { $0.id == "org.example.closedapp" }.count == 1, "can remove a closed app")
+Exclusions.setDisabled(false, for: "ru.oneme.desktop")
+expect(Exclusions.blocked("org.example.ClosedApp"), "other exclusions unchanged")
+for id in ["", "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.apple.securityagent"] {
+    Exclusions.setDisabled(false, for: id)
+    expect(Exclusions.blocked(id) && !Exclusions.canConfigure(id), "protected: " + id)
+}
+Exclusions.setManual(true, for: "org.example.ClosedApp")
+expect(!Exclusions.blocked("org.example.ClosedApp") && Exclusions.manualIDs == ["org.example.closedapp"], "manual app keeps shortcuts")
+expect(Exclusions.candidates(prioritizing: Exclusions.manualIDs).first?.id == "org.example.closedapp", "closed manual app can be removed")
+Exclusions.setDisabled(true, for: "org.example.closedapp")
+expect(Exclusions.manualIDs.isEmpty && Exclusions.blocked("org.example.ClosedApp"), "disabling clears manual mode")
+Exclusions.setManual(true, for: "com.apple.Passwords")
+expect(Exclusions.manualIDs.isEmpty && Exclusions.blocked("com.apple.Passwords"), "protected apps cannot be enabled manually")
+Exclusions.setManual(true, for: "org.example.app")
+Exclusions.setManual(false, for: "org.example.APP")
+expect(!Exclusions.blocked("org.example.app") && Exclusions.manualIDs.isEmpty, "return app to default")
+Exclusions.manualIDs = savedManual
+Exclusions.disabledIDs = savedDisabled
+let capsEdit = Editor.changedRange(Replacement(original: "ПРивет ", text: "Привет ", target: .ru))
+expect(capsEdit.offset == 1 && capsEdit.change.original == "Р" && capsEdit.change.text == "р", "edit only second capital")
+let spanEdit = Editor.changedRange(Replacement(original: "🙂ghbdtn! ", text: "🙂привет! ", target: .ru))
+expect(spanEdit.offset == 2 && spanEdit.change.text == "привет", "preserve UTF-16 prefix and punctuation")
+let soundURL = URL(fileURLWithPath: "Resources/Nabory.wav")
+if let sound = NSSound(contentsOf: soundURL, byReference: false) {
+    expect((0.18...0.20).contains(sound.duration), "original double click")
+} else { expect(false, "load switch sound") }
+
+// A blocked AX server must not stall keyboard dispatch or release a stale edit.
+func spinUntil(_ ready: () -> Bool, timeout: TimeInterval = 1.0) -> Bool {
+    let stop = Date().addingTimeInterval(timeout)
+    while !ready() && Date() < stop {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+    }
+    return ready()
+}
+let delayed = DispatchSemaphore(value: 0)
+let access = FieldAccess { owner in
+    if owner == 1 { _ = delayed.wait(timeout: .now() + 1) }
+    return owner != 2
+}
+var edits = 0
+access.whenEditable(pid: 1) { edits += 1 }
+expect(access.mode == .checking, "field probe returns without waiting for editor")
+var mainResponsive = false
+DispatchQueue.main.async { mainResponsive = true }
+expect(spinUntil({ mainResponsive }) && access.mode == .checking, "keyboard queue stays responsive")
+expect(spinUntil({ access.mode == .layoutOnly }) && edits == 0, "slow editor becomes layout only")
+delayed.signal()
+for _ in 0..<1000 { access.whenEditable(pid: 1) { edits += 1 } }
+expect(access.mode == .layoutOnly && edits == 0, "subsequent typing skips editor probes")
+access.reset()
+access.whenEditable(pid: 2) { edits += 1 }
+expect(spinUntil({ access.mode == .layoutOnly }) && edits == 0, "no caret or editor means layout only")
+access.reset()
+access.whenEditable(pid: 3) { edits += 1 }
+access.cancelEdit()
+expect(spinUntil({ access.mode == .editable }) && edits == 0, "typing cancels a stale correction")
+access.whenEditable(pid: 3) { edits += 1 }
+expect(edits == 1, "new compatible field restores editing")
+access.unavailable()
+access.whenEditable(pid: 3) { edits += 1 }
+expect(edits == 1 && access.mode == .layoutOnly, "inaccessible text or failed write stops retries")
+access.reset()
+access.whenEditable(pid: 2) { edits += 1 }
+access.reset()
+access.whenEditable(pid: 3) { edits += 2 }
+access.whenEditable(pid: 3) { edits += 4 }
+expect(spinUntil({ access.mode == .editable }) && edits == 5, "old focus ignored and latest action wins")
+expect(Editor.substring("🙂 ghbdtn", start: 3, length: 6) == "ghbdtn", "editor offsets use UTF-16")
+expect(Editor.substring("🙂 abc", start: 1, length: 3) == nil, "partial emoji rejected")
+expect(Editor.substring("abc", start: 1, length: 3) == nil, "stale range rejected")
+expect(Editor.substring("abc", start: -1, length: 3) == nil, "invalid position rejected")
+expect(Editor.substring(String(repeating: "a", count: 4001), start: 0, length: 3) == nil, "large document rejected")
+check("GHbd", "Прив")
+check("GHbdtn", "Привет")
+check("GHbdtn ", "Привет ", end: true)
+check("РУддщ ", "Hello ", .ru, end: true)
+check("ПРивет", "Привет", .ru)
+check("ПРИВЕТ", nil, .ru, end: true)
+let combined = converter.correction(before: "GHbdtn ", complete: true, source: .en, finished: true)
+expect(combined?.original == "GHbdtn " && combined?.target == .ru, "combined correction preserves undo and target")
+WordExceptions.add("ПРивет")
+check("ПРивет ", nil, .ru, end: true)
+WordExceptions.remove("ПРивет")
 func finish() -> Never {
     WordExceptions.words = savedExceptionsAtStart
     print("\(checks) checks, \(errors) failures")
@@ -206,23 +332,43 @@ func finish() -> Never {
 }
 if !real { finish() }
 
+// Model editors which provide AXValue and a caret, but no text-by-range API.
+final class ValueOnlyEditor: NSTextView {
+    override func accessibilityString(for range: NSRange) -> String? { nil }
+    override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? { nil }
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let window = NSWindow(contentRect:NSRect(x:0,y:0,width:400,height:160),styleMask:[.titled],backing:.buffered,defer:false)
+let window = NSWindow(contentRect:NSRect(x:0,y:0,width:400,height:220),styleMask:[.titled],backing:.buffered,defer:false)
 let text = NSTextView(frame:NSRect(x:0,y:0,width:400,height:90))
+let limited = ValueOnlyEditor(frame:NSRect(x:0,y:140,width:400,height:70))
+limited.string = "🙂 GHbdtn"
+limited.setSelectedRange(NSRange(location: 9, length: 0))
 let password = NSSecureTextField(frame:NSRect(x:0,y:100,width:300,height:32))
+password.stringValue = "example"
 window.contentView!.addSubview(text)
 window.contentView!.addSubview(password)
-text.string="my ghbdtn"
+window.contentView!.addSubview(limited)
 window.makeFirstResponder(text)
-text.setSelectedRange(NSRange(location:9,length:0))
 let root = AXUIElementCreateApplication(getpid())
-var edited = false, protected = false
+var edited = false, protected = false, fallback = false
 func walk(_ obj:AXUIElement){
     let editor = Editor(element:obj)
-    if editor.read("AXSubrole") as? String == "AXSecureTextField" { protected = !editor.safe }
+    if editor.read("AXSubrole") as? String == "AXSecureTextField" {
+        protected = !editor.safe
+        expect(editor.text(0, 1) == nil && editor.selection == nil, "secure editor refuses text and selection")
+    }
     if editor.read("AXRole") as? String == "AXTextArea" {
         expect(editor.safe,"ordinary text")
+        if editor.read("AXValue") as? String == limited.string {
+            let change = Replacement(original:"GHbdtn", text:"Привет", target:.ru)
+            expect(editor.string(3, 6) == change.original, "read short plain value with emoji")
+            expect(editor.replace(change, at:9), "replace in value-only editor")
+            expect(limited.string == "🙂 Привет", "preserve surrounding text")
+            fallback = true
+            return
+        }
         let change = Replacement(original:"ghbdtn", text:"привет",target:.ru)
         expect(!editor.replace(change,at:8),"stale caret")
         expect(editor.replace(change,at:9),"AX replace")
@@ -230,14 +376,28 @@ func walk(_ obj:AXUIElement){
         text.setSelectedRange(NSRange(location:3,length:6))
         expect(editor.replaceSelection("привет", with: "ghbdtn"), "AX selection replace")
         expect(text.string == "my ghbdtn" && text.selectedRange().length == 6, "AX selection result")
+        text.string = "my ПРивет !"
+        text.setSelectedRange(NSRange(location: 10, length: 0))
+        expect(editor.replace(Replacement(original: "ПРивет ", text: "Привет ", target: .ru), at: 10), "partial AX correction")
+        expect(text.string == "my Привет !" && text.selectedRange() == NSRange(location: 10, length: 0), "keep caret and suffix after partial edit")
+        text.string = "все в порядке"
+        let end = text.string.utf16.count
+        text.setSelectedRange(NSRange(location: end, length: 0))
+        expect(editor.read(kAXNumberOfCharactersAttribute) as? Int == end, "AX can confirm end")
+        let correction = Replacement(original: text.string, text: "всё в порядке", target: .ru, contextualYo: true)
+        expect(editor.replace(correction, at: end, allowSelectionFallback: false), "AX contextual ё")
+        expect(text.string == correction.text && editor.caret == end, "ё preserves cursor")
         edited = true
     }
     for e in editor.read("AXChildren") as? [AXUIElement] ?? [] { walk(e) }
 }
 window.orderBack(nil)
 DispatchQueue.main.asyncAfter(deadline:.now()+0.2) {
+    // Set up the sample after the window has processed its initial focus events.
+    text.string = "my ghbdtn"
+    text.setSelectedRange(NSRange(location: 9, length: 0))
     walk(root)
-    expect(edited && protected,"native editor + secure field")
+    expect(edited && protected && fallback,"native editor + secure field + value-only editor")
     finish()
 }
 app.run()

@@ -27,6 +27,7 @@ struct Replacement: Equatable {
     let original: String
     let text: String
     let target: Language
+    var contextualYo = false
 }
 
 enum WordExceptions {
